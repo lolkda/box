@@ -13,6 +13,7 @@ export const queryKeys = {
   settings: ["settings"] as const,
   logs: ["logs"] as const,
   tasks: ["tasks"] as const,
+  initialization: ["initialization"] as const,
   taskLogs: (id: string) => ["tasks", id, "logs"] as const,
   coreConfig: ["core-config"] as const,
   appLists: ["app-lists"] as const,
@@ -98,6 +99,16 @@ export function useTasksQuery(options: { enabled?: boolean } = {}) {
   });
 }
 
+export function useInitializationQuery(options: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: queryKeys.initialization,
+    queryFn: api.initStatus,
+    enabled: options.enabled ?? true,
+    refetchInterval: (query) => query.state.data?.active_task?.state === "running" ? 2000 : false,
+    staleTime: 1000,
+  });
+}
+
 export function useNetworkRulesQuery() {
   return useQuery({
     queryKey: queryKeys.networkRules,
@@ -153,6 +164,7 @@ function useInvalidateOperationalQueries() {
   const queryClient = useQueryClient();
   return useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.initialization });
     void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
     void queryClient.invalidateQueries({ queryKey: queryKeys.config });
     void queryClient.invalidateQueries({ queryKey: queryKeys.ruleProfile });

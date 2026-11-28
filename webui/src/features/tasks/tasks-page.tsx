@@ -4,6 +4,7 @@ import { Activity, Ban, ListChecks, RefreshCcw, ScrollText } from "lucide-react"
 import { api } from "../../api/client";
 import { queryKeys, useTaskLogsQuery, useTasksQuery } from "../../api/queries";
 import type { TaskInfo } from "../../api/types";
+import { TaskComponents } from "../../components/task-components";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
@@ -59,8 +60,10 @@ function TaskDetailSheet({ task, onClose }: { task: TaskInfo | null; onClose: ()
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={meta.tone}>{meta.label}</Badge>
             <Badge tone="neutral">退出码 {task.exit_code ?? "-"}</Badge>
+            {task.phase ? <Badge tone="info">{task.cancel_requested && task.state === "running" ? "正在安全取消" : task.phase === "installing" ? "发布文件中，不可取消" : task.phase}</Badge> : null}
             <Badge tone="neutral">{task.cancelable ? "可取消" : "不可取消"}</Badge>
           </div>
+          {task.components?.length ? <TaskComponents components={task.components} /> : null}
           <div className="max-h-[48dvh] overflow-auto rounded-xl bg-surface-muted p-3">
             {(logsQuery.data?.lines || []).length ? (
               <pre className="whitespace-pre-wrap break-all font-mono text-[10px] leading-5 text-fg-muted">
@@ -97,8 +100,8 @@ export function TasksPage() {
     if (!canceling) return;
     setCancelLoading(true);
     try {
-      await api.taskCancel(canceling.id);
-      toast({ title: "任务已取消", tone: "info" });
+      const result = await api.taskCancel(canceling.id);
+      toast({ title: result.state === "canceled" ? "任务已取消" : "已请求取消，正在安全停止", tone: "info" });
       setCanceling(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
     } catch (error) {
@@ -112,7 +115,7 @@ export function TasksPage() {
     <div className="space-y-4">
       <PageTitle
         title="任务中心"
-        description="后台任务由 shell 托管，关闭页面后仍可继续运行"
+        description="后台任务由 Rust 托管，关闭页面后仍可继续运行"
         action={
           <>
             <Badge tone={running ? "info" : "neutral"}>{running ? `${running} 运行中` : "空闲"}</Badge>

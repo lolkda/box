@@ -2,6 +2,9 @@ import type {
   AppListsData,
   ConfigData,
   CoreConfigData,
+  CoreChoice,
+  InitializationComponentId,
+  InitializationStatus,
   NetworkRulesData,
   RuleProfileCounts,
   SettingsData,
@@ -421,6 +424,63 @@ function startTask(kind: string, arg?: string): TaskInfo {
   return task;
 }
 
+const initAvailable: Record<InitializationComponentId, boolean> = { core: true, geox: true, yq: false, curl: false };
+let initChoice: CoreChoice = "stable";
+const initLabels: Record<InitializationComponentId, string> = { core: "mihomo 核心", geox: "GeoX 数据", yq: "yq", curl: "curl" };
+const initIds: InitializationComponentId[] = ["core", "geox", "yq", "curl"];
+
+function initializationStatus(): InitializationStatus {
+  return {
+    complete: initIds.every((id) => initAvailable[id]),
+    core_choice: initAvailable.core ? initChoice : "stable",
+    core_present: initAvailable.core,
+    core_options: [
+      {id: "stable", label: "mihomo 稳定版", available: true, reason: null},
+      {id: "alpha", label: "mihomo Alpha", available: true, reason: null},
+      {id: "smart", label: "mihomo Smart", available: true, reason: null},
+    ],
+    components: initIds.map((id) => ({id, label: initLabels[id], available: initAvailable[id], exists: initAvailable[id], state: initAvailable[id] ? "installed" : "missing", version: id === "core" && initAvailable.core ? "Mihomo Meta mock" : null, detail: initAvailable[id] ? null : "模拟环境：组件尚未安装"})),
+    can_start: initAvailable.core && state.configExists,
+    start_check: "prerequisites",
+    start_blockers: initAvailable.core && state.configExists ? [] : ["核心或配置缺少"],
+    active_task: state.tasks.find((task) => task.state === "running") || null,
+    last_task: state.tasks.find((task) => task.kind === "initialize") || null,
+  };
+}
+function startInitialization(core: CoreChoice): TaskInfo {
+  const task: TaskInfo = {
+    id: String(Date.now()) + "-" + Math.floor(Math.random() * 999), kind: "initialize", title: "初始化全部组件", state: "running",
+    pid: 1000, started_at: now(), finished_at: "", exit_code: null, cancelable: true, output_size: 0, phase: "preparing", cancel_requested: false,
+    components: initIds.map((id) => ({id, label: initLabels[id], state: "pending", phase: "preparing", message: null})),
+  };
+  state.tasks.unshift(task);
+  const advance = (index: number) => {
+    if (task.state !== "running") return;
+    if (task.cancel_requested) {
+      for (const item of task.components || []) if (item.state === "running") { item.state = "canceled"; item.phase = "done"; item.message = "用户已取消"; }
+      task.state = "canceled"; task.phase = "done"; task.cancelable = false; task.exit_code = 10; task.finished_at = now(); return;
+    }
+    const item = task.components?.[index];
+    if (!item) { task.state = "success"; task.phase = "done"; task.cancelable = false; task.exit_code = 0; task.finished_at = now(); return; }
+    if (initAvailable[item.id]) { item.state = "skipped"; item.phase = "done"; item.message = "复用已有组件"; window.setTimeout(() => advance(index + 1), 30); return; }
+    item.state = "running"; item.phase = "downloading"; task.phase = "downloading";
+    window.setTimeout(() => {
+      if (task.cancel_requested) { advance(index); return; }
+      item.phase = "installing"; task.phase = "installing"; task.cancelable = false;
+      window.setTimeout(() => {
+        initAvailable[item.id] = true;
+        if (item.id === "core") initChoice = core;
+        item.state = "success"; item.phase = "done"; item.message = "模拟安装完成";
+        task.cancelable = true; task.phase = "preparing";
+        state.logs.push("[mock] " + item.label + "初始化完成"); task.output_size += 100;
+        advance(index + 1);
+      }, 300);
+    }, 1800);
+  };
+  window.setTimeout(() => advance(0), 50);
+  return task;
+}
+
 function handle(args: string[]): unknown {
   const [resource, action, ...rest] = args;
   const json = args.includes("--json");
@@ -713,6 +773,16 @@ function handle(args: string[]): unknown {
       state.subscriptions = [];
       return envelope({ cleared: true });
     }
+    case "init": {
+      if (action === "status") return envelope(initializationStatus());
+      if (action === "start") {
+        if (state.tasks.some((task) => task.state === "running")) return failure("E_BUSY", "已有任务正在运行");
+        const core = rest[0] === "--json" || !rest[0] ? "stable" : rest[0];
+        if (!["stable", "alpha", "smart"].includes(core)) return failure("E_VALIDATION", "未知核心分支");
+        return envelope(startInitialization(core as CoreChoice));
+      }
+      break;
+    }
     case "task": {
       if (action === "start") {
         if (state.tasks.some((task) => task.state === "running")) return failure("E_BUSY", "已有任务正在运行");
@@ -731,6 +801,13 @@ function handle(args: string[]): unknown {
       if (action === "cancel") {
         const task = taskOf(rest[0]);
         if (!task) return failure("E_NOT_FOUND", "任务不存在");
+        if (task.kind === "initialize") {
+          if (task.state !== "running") return failure("E_VALIDATION", "任务已结束");
+          if (task.cancel_requested) return envelope(task);
+          if (!task.cancelable || task.phase === "installing") return failure("E_BUSY", "正在发布正式文件，此阶段不可取消");
+          task.cancel_requested = true; task.phase = "canceling"; task.cancelable = false;
+          return envelope(task);
+        }
         if (!task.cancelable) return failure("E_VALIDATION", "该任务不可取消");
         task.state = "canceled";
         task.finished_at = now();

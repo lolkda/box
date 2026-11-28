@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::download;
 use crate::error::{BoxError, ErrorCode, Result};
+use crate::initialization;
 use crate::paths::Paths;
 use crate::settings::SettingsStore;
 use crate::sub;
@@ -43,12 +44,17 @@ pub struct LogsParams {
 }
 
 pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
+    util::ensure_dir(&paths.tasks_dir, true)?;
+    let start_lock = util::lock_exclusive(&paths.tasks_dir.join(".start.lock"), true)?;
+    let execution_check = util::lock_exclusive(&paths.tasks_dir.join(".execution.lock"), false)?;
+    drop(execution_check);
     if let Some(running) = running_id(paths)? {
         return Err(
             BoxError::new(ErrorCode::Busy, "a task is already running").with_detail(running)
         );
     }
     let title = match params.kind.as_str() {
+        "initialize" => "初始化全部组件",
         "sub-update" => "更新订阅",
         "geox" => "更新 GeoX",
         "upyq" => "更新 yq",
@@ -77,6 +83,12 @@ pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
             )));
         }
     }
+    if params.kind == "initialize" {
+        let choice = initialization::CoreChoice::parse(params.arg.as_deref().unwrap_or("stable"))?;
+        if fs::symlink_metadata(&paths.core_bin).is_err() {
+            choice.validate()?;
+        }
+    }
     util::ensure_dir(&paths.tasks_dir, true)?;
     cleanup_old_tasks(paths, 20);
     let id = new_task_id(paths)?;
@@ -84,6 +96,7 @@ pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
     util::ensure_dir(&dir, true)?;
     write_value(&dir, "kind", &params.kind)?;
     write_value(&dir, "title", title)?;
+    write_value(&dir, "started_ms", &util::now_ms().to_string())?;
     write_value(&dir, "state", STATE_RUNNING)?;
     let cancelable = if params.kind == "upkernel" {
         "false"
@@ -94,6 +107,12 @@ pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
     write_value(&dir, "started_at", &now())?;
     if let Some(arg) = &params.arg {
         write_value(&dir, "arg", arg)?;
+    }
+    if params.kind == "initialize" {
+        initialization::prepare_task(
+            &dir,
+            initialization::CoreChoice::parse(params.arg.as_deref().unwrap_or("stable"))?,
+        )?;
     }
     let output = fs::OpenOptions::new()
         .create(true)
@@ -127,6 +146,13 @@ pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
         .spawn()
         .map_err(|error| BoxError::from(error).with_detail("cannot spawn task runner"))?;
     write_value(&dir, "pid", &child.id().to_string())?;
+    write_value(&dir, "boot_id", &boot_id())?;
+    write_value(
+        &dir,
+        "pid_start",
+        &process_start(child.id()).unwrap_or_default(),
+    )?;
+    drop(start_lock);
     std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -150,16 +176,53 @@ pub fn start(paths: &Paths, params: StartParams) -> Result<Value> {
 }
 
 pub fn run_task(paths: &Paths, id: &str) -> i32 {
+    if !valid_id(id) {
+        eprintln!("invalid task id");
+        return 1;
+    }
     let dir = paths.tasks_dir.join(id);
-    if !valid_id(id) || !dir.is_dir() {
+    if !dir.is_dir() {
         eprintln!("task does not exist: {id}");
         return 1;
+    }
+    let _execution = match util::lock_exclusive(&paths.tasks_dir.join(".execution.lock"), true) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    if read_value(&dir, "state") != STATE_RUNNING {
+        eprintln!("task has already ended");
+        return 1;
+    }
+    for (name, value) in [
+        ("pid", std::process::id().to_string()),
+        ("boot_id", boot_id()),
+        (
+            "pid_start",
+            process_start(std::process::id()).unwrap_or_default(),
+        ),
+    ] {
+        if let Err(error) = write_value(&dir, name, &value) {
+            eprintln!("{error}");
+            let _ = write_value(&dir, "state", "failed");
+            return 1;
+        }
     }
     let kind = read_value(&dir, "kind");
     let arg = read_value(&dir, "arg");
     let result = (|| -> Result<Value> {
         let store = SettingsStore::open(paths.clone())?;
         match kind.as_str() {
+            "initialize" => {
+                let policy = download::policy_from_settings(&store)?;
+                let choice = initialization::CoreChoice::parse(&arg)?;
+                if fs::symlink_metadata(&paths.core_bin).is_err() {
+                    choice.validate()?;
+                }
+                initialization::run(paths, id, choice, &policy)
+            }
             "upcnip" => update_cnip(paths, &store),
             "xui" | "upxui" => {
                 let policy = download::policy_from_settings(&store)?;
@@ -227,10 +290,20 @@ pub fn run_task(paths: &Paths, id: &str) -> i32 {
         }
         Err(error) => {
             eprintln!("{error}");
-            let _ = write_value(&dir, "exit_code", "1");
-            let _ = write_value(&dir, "state", "failed");
+            let canceled = error.code == ErrorCode::Canceled;
+            let state = if canceled { "canceled" } else { "failed" };
+            let code = if canceled {
+                ErrorCode::Canceled.exit_code()
+            } else {
+                1
+            };
+            if kind == "initialize" {
+                let _ = initialization::finish_interrupted(&dir, state);
+            }
+            let _ = write_value(&dir, "exit_code", &code.to_string());
+            let _ = write_value(&dir, "state", state);
             let _ = write_value(&dir, "finished_at", &now());
-            1
+            code
         }
     }
 }
@@ -486,6 +559,12 @@ pub fn interrupt_all(paths: &Paths) -> Result<usize> {
             continue;
         };
         let dir = paths.tasks_dir.join(id);
+        if read_value(&dir, "kind") == "initialize" {
+            if initialization::request_cancel(&dir).is_ok() {
+                count += 1;
+            }
+            continue;
+        }
         if read_value(&dir, "cancelable") == "true" {
             let _ = cancel(paths, IdParams { id: id.to_string() });
         } else {
@@ -505,6 +584,10 @@ pub fn cancel(paths: &Paths, params: IdParams) -> Result<Value> {
     update_interrupted(&dir);
     if read_value(&dir, "state") != STATE_RUNNING {
         return Err(BoxError::validation("task has already ended"));
+    }
+    if read_value(&dir, "kind") == "initialize" {
+        initialization::request_cancel(&dir)?;
+        return info(&dir);
     }
     if read_value(&dir, "cancelable") != "true" {
         return Err(BoxError::validation("task is not cancelable"));
@@ -611,7 +694,7 @@ fn info(dir: &Path) -> Result<Value> {
     let exit_code = read_value(dir, "exit_code").parse::<i32>().ok();
     let cancelable = read_value(dir, "cancelable") == "true";
     let output_size = fs::metadata(dir.join("output.log")).map_or(0, |metadata| metadata.len());
-    Ok(json!({
+    let mut data = json!({
         "id": id,
         "kind": read_value(dir, "kind"),
         "title": read_value(dir, "title"),
@@ -622,20 +705,64 @@ fn info(dir: &Path) -> Result<Value> {
         "exit_code": exit_code,
         "cancelable": cancelable,
         "output_size": output_size
-    }))
+    });
+    if read_value(dir, "kind") == "initialize" {
+        if let Some(fields) = initialization::task_fields(dir)?.as_object() {
+            if let Some(object) = data.as_object_mut() {
+                object.extend(fields.clone());
+            }
+        }
+    }
+    Ok(data)
 }
 
 fn update_interrupted(dir: &Path) {
     if read_value(dir, "state") != STATE_RUNNING {
         return;
     }
+    let now_ms = util::now_ms();
+    let launching = read_value(dir, "started_ms")
+        .parse::<u64>()
+        .ok()
+        .is_some_and(|start| start <= now_ms && now_ms - start < 5_000);
     match read_pid(dir) {
-        Some(pid) if pid_alive(pid) => {}
+        Some(pid) if pid_alive(pid) => {
+            if read_value(dir, "kind") == "initialize"
+                || !read_value(dir, "boot_id").is_empty()
+                || !read_value(dir, "pid_start").is_empty()
+            {
+                let boot = read_value(dir, "boot_id");
+                let expected = read_value(dir, "pid_start");
+                if launching && (boot.is_empty() || expected.is_empty()) {
+                    return;
+                }
+                if boot != boot_id() || process_start(pid).as_deref() != Some(expected.as_str()) {
+                    mark_interrupted(dir);
+                }
+            }
+        }
+        None if launching => {}
         _ => mark_interrupted(dir),
     }
 }
 
+fn boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn process_start(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split_whitespace().nth(19).map(str::to_string)
+}
+
 fn mark_interrupted(dir: &Path) {
+    if read_value(dir, "kind") == "initialize" {
+        let _ = initialization::finish_interrupted(dir, "interrupted");
+    }
     let _ = write_value(dir, "state", "interrupted");
     let _ = write_value(dir, "finished_at", &now());
 }

@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api/client";
 import type { ServiceAction } from "../../api/types";
-import { queryKeys, useStatusQuery } from "../../api/queries";
+import { queryKeys, useInitializationQuery, useStatusQuery } from "../../api/queries";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card } from "../../components/ui/card";
@@ -34,6 +34,7 @@ const actionLabels: Record<ServiceAction, string> = {
 
 export function OverviewPage() {
   const statusQuery = useStatusQuery({ live: true });
+  const initializationQuery = useInitializationQuery();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const toast = useToast();
@@ -85,6 +86,7 @@ export function OverviewPage() {
             aria-label="刷新概览"
             onClick={() => {
               void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+              void queryClient.invalidateQueries({ queryKey: queryKeys.initialization });
             }}
           >
             <RefreshCcw size={17} />
@@ -92,6 +94,17 @@ export function OverviewPage() {
         }
       />
 
+      {initializationQuery.data && !initializationQuery.data.complete ? (
+        <Card className="border-info/30 bg-info/5 p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold">{initializationQuery.data.core_present ? "部分组件待补齐" : "模块已安装，核心待初始化"}</p>
+              <p className="mt-1 text-[11px] leading-5 text-fg-muted">安装模块不下载组件；进入初始化页，由 Rust 后台完成整套安装。不会自动启动代理。</p>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => navigate("/initialize")}>组件初始化</Button>
+          </div>
+        </Card>
+      ) : null}
       {statusQuery.isLoading ? (
         <PageSkeleton />
       ) : statusQuery.error ? (

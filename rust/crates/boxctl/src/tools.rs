@@ -132,21 +132,6 @@ pub fn curl_url(tag: &str) -> Result<String> {
     ))
 }
 
-fn find_curl(dir: &Path) -> Option<PathBuf> {
-    for entry in fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_curl(&path) {
-                return Some(found);
-            }
-        } else if path.file_name().is_some_and(|name| name == "curl") {
-            return Some(path);
-        }
-    }
-    None
-}
-
 pub fn update_curl(paths: &Paths, policy: &Policy) -> Result<Value> {
     util::ensure_dir(&paths.run_dir, true)?;
     let api = paths.run_dir.join("curl-release.json");
@@ -187,7 +172,7 @@ pub fn update_curl(paths: &Paths, policy: &Policy) -> Result<Value> {
     let url = curl_url(&tag)?;
     download::download_to_file(&archive, &url, policy, None)?;
 
-    // Android has no xz binary by default; decode in Rust before calling tar.
+    // Android has no xz binary by default; decode and inspect tar members in Rust.
     let tar_path = paths.run_dir.join("curl.tar");
     let _ = util::remove_file_if_exists(&tar_path);
     {
@@ -195,39 +180,69 @@ pub fn update_curl(paths: &Paths, policy: &Policy) -> Result<Value> {
             File::open(&archive)
                 .map_err(|error| BoxError::from(error).with_detail("cannot open curl archive"))?,
         );
-        let mut output = File::create(&tar_path)
+        let output = File::create(&tar_path)
             .map_err(|error| BoxError::from(error).with_detail("cannot create curl tar"))?;
-        lzma_rs::xz_decompress(&mut input, &mut output).map_err(|error| {
-            let _ = util::remove_file_if_exists(&tar_path);
-            BoxError::new(
+        let mut output = download::BoundedWriter {
+            inner: output,
+            policy,
+            remaining: 256 * 1024 * 1024,
+        };
+        if let Err(error) = lzma_rs::xz_decompress(&mut input, &mut output) {
+            download::check_cancel(policy)?;
+            return Err(BoxError::new(
                 crate::error::ErrorCode::Content,
-                "cannot decompress curl archive",
+                "cannot decompress bounded curl archive",
             )
-            .with_detail(error.to_string())
-        })?;
+            .with_detail(error.to_string()));
+        }
+        output.inner.sync_all()?;
+        download::check_cancel(policy)?;
     }
 
-    let status = Command::new("tar")
-        .arg("-xf")
-        .arg(&tar_path)
-        .arg("-C")
-        .arg(&extract)
-        .status()
-        .map_err(|error| BoxError::from(error).with_detail("cannot start tar"))?;
-    if !status.success() {
-        let _ = fs::remove_dir_all(&extract);
-        let _ = util::remove_file_if_exists(&tar_path);
-        return Err(BoxError::new(
-            crate::error::ErrorCode::Command,
-            "tar failed to extract curl",
-        ));
+    // Do not unpack remote paths, links or permissions into a root-owned tree.
+    // Extract only the regular curl payload to a fixed staging filename.
+    let binary = extract.join("curl");
+    let mut archive_reader = tar::Archive::new(File::open(&tar_path)?);
+    let mut found = false;
+    for entry in archive_reader.entries()? {
+        download::check_cancel(policy)?;
+        let mut entry = entry?;
+        let member = entry.path()?.into_owned();
+        if member.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return Err(BoxError::new(
+                crate::error::ErrorCode::Content,
+                "curl archive contains an unsafe path",
+            ));
+        }
+        if member.file_name().is_none_or(|name| name != "curl") {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(BoxError::new(
+                crate::error::ErrorCode::Content,
+                "curl archive payload is not a regular file",
+            ));
+        }
+        let mut output = File::create(&binary)?;
+        download::copy_bounded(&mut entry, &mut output, 256 * 1024 * 1024, policy)?;
+        output.sync_all()?;
+        found = true;
+        break;
     }
-    let binary = find_curl(&extract).ok_or_else(|| {
-        BoxError::new(
+    if !found {
+        return Err(BoxError::new(
             crate::error::ErrorCode::Content,
             "curl binary not found in archive",
-        )
-    })?;
+        ));
+    }
+    download::check_cancel(policy)?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
         .map_err(|error| BoxError::from(error).with_detail("cannot chmod curl"))?;
@@ -272,6 +287,40 @@ pub fn parse_smart_tag(html: &str) -> Option<String> {
     None
 }
 
+fn decompress_gzip(archive: &Path, output: &Path, policy: &Policy) -> Result<()> {
+    download::check_cancel(policy)?;
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| -> Result<()> {
+        let mut reader = child
+            .stdout
+            .take()
+            .ok_or_else(|| BoxError::internal("gzip has no stdout"))?;
+        let mut target = File::create(output)?;
+        download::copy_bounded(&mut reader, &mut target, 256 * 1024 * 1024, policy)?;
+        target.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = util::remove_file_if_exists(output);
+        return Err(error);
+    }
+    if !child.wait()?.success() {
+        let _ = util::remove_file_if_exists(output);
+        return Err(BoxError::new(
+            crate::error::ErrorCode::Content,
+            "gzip failed to decompress core",
+        ));
+    }
+    download::check_cancel(policy)
+}
+
 fn install_gz_core(paths: &Paths, url: &str, policy: &Policy) -> Result<Value> {
     util::ensure_dir(&paths.run_dir, true)?;
     let archive = paths.run_dir.join("mihomo-download.gz");
@@ -279,25 +328,7 @@ fn install_gz_core(paths: &Paths, url: &str, policy: &Policy) -> Result<Value> {
     let _ = util::remove_file_if_exists(&archive);
     let _ = util::remove_file_if_exists(&temp_bin);
     let report = download::download_to_file(&archive, url, policy, None)?;
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .arg(&archive)
-        .stdout(Stdio::from(File::create(&temp_bin).map_err(|error| {
-            BoxError::from(error).with_detail("cannot create core temp")
-        })?))
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| BoxError::from(error).with_detail("cannot start gzip"))?;
-    let status = child
-        .wait()
-        .map_err(|error| BoxError::from(error).with_detail("cannot wait for gzip"))?;
-    if !status.success() {
-        let _ = util::remove_file_if_exists(&temp_bin);
-        return Err(BoxError::new(
-            crate::error::ErrorCode::Command,
-            "gzip failed to decompress core",
-        ));
-    }
+    decompress_gzip(&archive, &temp_bin, policy)?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&temp_bin, fs::Permissions::from_mode(0o755))
         .map_err(|error| BoxError::from(error).with_detail("cannot chmod core"))?;
@@ -369,7 +400,11 @@ pub fn update_mihomo(paths: &Paths, policy: &Policy) -> Result<Value> {
     let stable = crate::settings::SettingsStore::open(paths.clone())
         .ok()
         .and_then(|store| store.load().ok())
-        .and_then(|s| s.get("mihomo_stable").and_then(Value::as_str).map(str::to_string))
+        .and_then(|s| {
+            s.get("mihomo_stable")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .map(|v| v == "enable")
         .unwrap_or(true);
     util::ensure_dir(&paths.run_dir, true)?;
@@ -444,25 +479,7 @@ pub fn update_mihomo(paths: &Paths, policy: &Policy) -> Result<Value> {
     let url = mihomo_asset_url_channel(&tag, stable)?;
     let archive_report = download::download_to_file(&archive, &url, policy, None)?;
 
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .arg(&archive)
-        .stdout(Stdio::from(File::create(&temp_bin).map_err(|error| {
-            BoxError::from(error).with_detail("cannot create mihomo temp")
-        })?))
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| BoxError::from(error).with_detail("cannot start gzip"))?;
-    let status = child
-        .wait()
-        .map_err(|error| BoxError::from(error).with_detail("cannot wait for gzip"))?;
-    if !status.success() {
-        let _ = util::remove_file_if_exists(&temp_bin);
-        return Err(BoxError::new(
-            crate::error::ErrorCode::Command,
-            "gzip failed to decompress mihomo",
-        ));
-    }
+    decompress_gzip(&archive, &temp_bin, policy)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&temp_bin, std::fs::Permissions::from_mode(0o755))
         .map_err(|error| BoxError::from(error).with_detail("cannot chmod mihomo"))?;

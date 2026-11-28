@@ -36,15 +36,17 @@ BOXCTL_TEMP_PID=""
 
 boxctl_install_daemon_start() {
   [ -x "${BOXCTL_BIN}" ] || return 1
-  if [ -S "${BOXCTL_SOCKET}" ]; then
+  if [ -S "${BOXCTL_SOCKET}" ] && "${BOXCTL_BIN}" --root /data/adb/box settings get --json >/dev/null 2>&1; then
     return 0
   fi
   mkdir -p /data/adb/box/run
-  "${BOXCTL_BIN}" --root /data/adb/box daemon >> /data/adb/box/run/boxctl-install.log 2>&1 &
+  BOXCTL_INSTALLING="${1:-1}" "${BOXCTL_BIN}" --root /data/adb/box daemon >> /data/adb/box/run/boxctl-install.log 2>&1 &
   BOXCTL_TEMP_PID=$!
   local attempt=0
   while [ "${attempt}" -lt 10 ]; do
-    [ -S "${BOXCTL_SOCKET}" ] && return 0
+    if [ -S "${BOXCTL_SOCKET}" ] && "${BOXCTL_BIN}" --root /data/adb/box settings get --json >/dev/null 2>&1; then
+      return 0
+    fi
     sleep 1
     attempt=$((attempt + 1))
   done
@@ -63,7 +65,17 @@ boxctl_install_stop_existing() {
   [ -x "${BOXCTL_BIN}" ] || return 0
   if [ -f "/data/adb/box/run/boxctl/daemon.pid" ]; then
     existing_pid=$(cat "/data/adb/box/run/boxctl/daemon.pid" 2>/dev/null | tr -cd '0-9')
-    if [ -n "${existing_pid}" ] && [ "${existing_pid}" -gt 1 ] 2>/dev/null; then
+    if [ -n "${existing_pid}" ] && [ "${existing_pid}" -gt 1 ] 2>/dev/null && kill -0 "${existing_pid}" 2>/dev/null; then
+      existing_exe=$(readlink "/proc/${existing_pid}/exe" 2>/dev/null)
+      case "${existing_exe}" in
+        "${BOXCTL_BIN}"|"${BOXCTL_BIN} (deleted)") ;;
+        *) ui_print "! 管理进程身份无法确认，未发送停止信号"; return 1 ;;
+      esac
+      existing_cmd=$(tr '\000' ' ' < "/proc/${existing_pid}/cmdline" 2>/dev/null)
+      case "${existing_cmd}" in
+        *" daemon "*) ;;
+        *) ui_print "! PID 不是管理 daemon，未发送停止信号"; return 1 ;;
+      esac
       : > "/data/adb/box/run/boxctl/daemon.stop" 2>/dev/null || true
       kill -TERM "${existing_pid}" >/dev/null 2>&1 || true
       attempt=0
@@ -71,8 +83,14 @@ boxctl_install_stop_existing() {
         sleep 1
         attempt=$((attempt + 1))
       done
+      kill -0 "${existing_pid}" 2>/dev/null && return 1
     fi
   fi
+  if [ -S "${BOXCTL_SOCKET}" ] && "${BOXCTL_BIN}" --root /data/adb/box settings get --json >/dev/null 2>&1; then
+    ui_print "! 管理 daemon 仍在运行，数据未迁移"
+    return 1
+  fi
+  return 0
 }
 if [ -d "/data/adb/modules/box_for_magisk" ]; then
   rm -rf "/data/adb/modules/box_for_magisk"
@@ -80,7 +98,14 @@ if [ -d "/data/adb/modules/box_for_magisk" ]; then
 fi
 
 ui_print "- 正在安装 Box for Magisk/KernelSU/APatch"
-unzip -o "$ZIPFILE" -x 'META-INF/*' -x 'webroot/*' -d "$MODPATH" >&2
+unzip -o "$ZIPFILE" -x 'META-INF/*' -x 'webroot/*' -d "$MODPATH" >&2 || abort "! 本地模块文件解压失败"
+
+# 缺少管理底座时不能继续迁移用户数据或报告安装成功。
+for base_file in box/settings.default.json box/settings.schema.json box/mihomo/config.yaml box_service.sh uninstall.sh; do
+  [ -s "$MODPATH/$base_file" ] || abort "! 模块包缺少管理文件：$base_file"
+done
+unzip -o "$ZIPFILE" 'webroot/*' -d "$MODPATH" >&2 || abort "! 管理 WebUI 解压失败"
+[ -s "$MODPATH/webroot/index.html" ] || abort "! 模块包缺少管理 WebUI"
 
 # 先把构建时内置的 zashboard 暂存到安装临时目录，避免恢复旧 mihomo 数据时被覆盖。
 if [ ! -d "$MODPATH/box/mihomo/dashboard" ] || [ ! -f "$MODPATH/box/mihomo/dashboard/index.html" ]; then
@@ -95,7 +120,22 @@ cp -a "$MODPATH/box/mihomo/dashboard/." "$ZASHBOARD_STAGE/"
 DEFAULT_CONFIG_STAGE="$MODPATH/default-config.yaml"
 cp -f "$MODPATH/box/mihomo/config.yaml" "$DEFAULT_CONFIG_STAGE" 2>/dev/null || true
 
-boxctl_install_stop_existing
+# 预检只读取本地进程与任务，不下载；必须在移动用户数据之前完成。
+PACKAGE_BOXCTL="$MODPATH/box/bin/boxctl"
+[ -f "${PACKAGE_BOXCTL}" ] || abort "! 模块包缺少 boxctl"
+chmod 0755 "${PACKAGE_BOXCTL}" || abort "! boxctl 权限设置失败"
+if ! "${PACKAGE_BOXCTL}" --root /data/adb/box internal install-preflight --json >/dev/null 2>&1; then
+  abort "! 后台维护任务尚未结束或预检失败，请先在任务中心处理后重新安装"
+fi
+if ! boxctl_install_stop_existing; then
+  abort "! 无法安全停止旧管理 daemon，用户数据未迁移，请重启后重试"
+fi
+# 停止 daemon 后再次检查，覆盖预检与停止之间刚启动的任务。
+if ! "${PACKAGE_BOXCTL}" --root /data/adb/box internal install-preflight --json >/dev/null 2>&1; then
+  rm -f /data/adb/box/run/boxctl/daemon.stop
+  boxctl_install_daemon_start 0 || true
+  abort "! 检测到仍在运行的维护任务，用户数据未迁移，请处理任务后重试"
+fi
 
 legacy_settings="false"
 if [ -d "/data/adb/box" ]; then
@@ -213,7 +253,7 @@ handle_choice() {
     local question="$1"
     if [ -f "/data/adb/box_install_noninteractive" ]; then
         ui_print " "
-        ui_print "- 非交互安装：跳过可选下载/确认"
+        ui_print "- 非交互安装：跳过可选确认"
         return 1
     fi
     local choice_yes="${2:-是}"
@@ -252,120 +292,9 @@ ui_print "==         Box for Magisk/KernelSU/APatch 安装程序         =="
 ui_print "==========================================================="
 
 
-if handle_choice "是否需要下载内核或数据文件？" "是，进行下载" "否，全部跳过"; then
-
-    if handle_choice "是否使用镜像加速接下来的下载？" "使用加速" "直接下载"; then
-        ui_print "- 已启用镜像加速。"
-        if [ -x "/data/adb/box/bin/boxctl" ]; then
-            /data/adb/box/bin/boxctl --root /data/adb/box settings set use_ghproxy true --json >/dev/null 2>&1 || true
-        else
-            ui_print "  ! legacy box.tool is sealed; use boxctl"
-        fi
-    else
-        ui_print "- 已禁用镜像加速。"
-        if [ -x "/data/adb/box/bin/boxctl" ]; then
-            /data/adb/box/bin/boxctl --root /data/adb/box settings set use_ghproxy false --json >/dev/null 2>&1 || true
-        else
-            ui_print "  ! legacy box.tool is sealed; use boxctl"
-        fi
-    fi
-
-    COMPONENTS_TO_DOWNLOAD=""
-
-    if handle_choice "是否需要自定义下载内容？" "自定义" "一键下载所有组件"; then
-        ui_print "- 进入自定义下载..."
-        if handle_choice "是否下载 GeoX 数据文件 (geoip/geosite)？" "下载" "跳过"; then
-            COMPONENTS_TO_DOWNLOAD="$COMPONENTS_TO_DOWNLOAD geox"
-        fi
-        if handle_choice "是否下载实用工具 (yq, curl)？" "下载" "跳过"; then
-            COMPONENTS_TO_DOWNLOAD="$COMPONENTS_TO_DOWNLOAD utils"
-        fi
-        
-        ui_print " "
-        ui_print "-----------------------------------------------------------"
-        ui_print "- 请选择您需要下载的内核:"
-        if handle_choice "  - 下载 mihomo 内核？" "下载" "跳过"; then
-            COMPONENTS_TO_DOWNLOAD="$COMPONENTS_TO_DOWNLOAD mihomo"
-        fi
-        if handle_choice "  - 下载 mihomo_smart (带Smart策略组) 内核？（与mihomo冲突，请勿同时下载）" "下载" "跳过"; then
-            COMPONENTS_TO_DOWNLOAD="$COMPONENTS_TO_DOWNLOAD mihomo_smart"
-        fi
-    else
-        ui_print "- 已选择一键下载所有组件。"
-        COMPONENTS_TO_DOWNLOAD="geox utils mihomo"
-    fi
-
-    ui_print " "
-    ui_print "==========================================================="
-    ui_print "- 下载任务预览"
-    ui_print "-----------------------------------------------------------"
-    
-    if [ -z "$COMPONENTS_TO_DOWNLOAD" ]; then
-        ui_print "  - 无任何下载任务。"
-    else
-        COMPONENTS_TO_DOWNLOAD=$(echo "$COMPONENTS_TO_DOWNLOAD" | sed 's/^ *//')
-        ui_print "  - 将要下载: ${COMPONENTS_TO_DOWNLOAD}"
-    fi
-    ui_print "==========================================================="
-
-    if [ -n "$COMPONENTS_TO_DOWNLOAD" ]; then
-        if handle_choice "是否开始执行以上下载任务？" "开始下载" "取消全部"; then
-            ui_print "- 开始执行下载..."
-            for component in $COMPONENTS_TO_DOWNLOAD; do
-              case "$component" in
-                geox)
-                  ui_print "  -> 正在下载 GeoX..."
-                  if boxctl_install_daemon_start; then
-                    if ! "${BOXCTL_BIN}" --root /data/adb/box task start geox --wait --json >/dev/null 2>&1; then
-                      ui_print "  ! Rust GeoX 更新失败，回退旧脚本"
-                      ui_print "  ! legacy box.tool is sealed; use boxctl"
-                    fi
-                  else
-                    ui_print "  ! legacy box.tool is sealed; use boxctl"
-                  fi
-                  ;;
-                utils)
-                  ui_print "  -> 正在下载 yq..."
-                  if boxctl_install_daemon_start; then
-                    if ! "${BOXCTL_BIN}" --root /data/adb/box task start upyq --wait --json >/dev/null 2>&1; then
-                      ui_print "  ! Rust yq 更新失败，回退旧脚本"
-                      ui_print "  ! legacy box.tool is sealed; use boxctl"
-                    fi
-                  else
-                    ui_print "  ! legacy box.tool is sealed; use boxctl"
-                  fi
-                  ui_print "  -> 正在下载 curl..."
-                  if boxctl_install_daemon_start; then
-                    if ! "${BOXCTL_BIN}" --root /data/adb/box task start upcurl --wait --json >/dev/null 2>&1; then
-                      ui_print "  ! Rust curl 更新失败，回退旧脚本"
-                      ui_print "  ! legacy box.tool is sealed; use boxctl"
-                    fi
-                  else
-                    ui_print "  ! legacy box.tool is sealed; use boxctl"
-                  fi
-                  ;;
-                *)
-                  ui_print "  -> 正在下载内核: $component..."
-                  if boxctl_install_daemon_start; then
-                    if ! "${BOXCTL_BIN}" --root /data/adb/box task start upkernel "$component" --wait --json >/dev/null 2>&1; then
-                      ui_print "  ! Rust 内核更新失败，回退旧脚本"
-                      ui_print "  ! legacy box.tool is sealed; use boxctl"
-                    fi
-                  else
-                    ui_print "  ! legacy box.tool is sealed; use boxctl"
-                  fi
-                  ;;
-              esac
-            done
-            ui_print "- 所有下载任务已完成！"
-        else
-            ui_print "- 已取消所有下载任务。"
-        fi
-    fi
-else
-    ui_print "- 已跳过所有下载步骤。"
-fi
-
+ui_print "- 组件下载已移至 KernelSU WebUI 的组件初始化页面"
+ui_print "- 本次只部署管理底座，已有可用组件继续复用"
+ui_print "- 安装后请重启，再打开 WebUI 初始化；也可使用 boxctl init start"
 
 if [ "${backup_box}" = "true" ]; then
   ui_print " "
@@ -435,7 +364,7 @@ fi
 # 旧 settings/renew 迁移交由 Rust 准备步骤：先备份，再重置并写升级确认门槛。
 if [ "${legacy_settings}" = "true" ] && [ -x "/data/adb/box/bin/boxctl" ]; then
   ui_print "- 正在执行 Rust 升级准备（备份 settings/token/旧名单）"
-  if /data/adb/box/bin/boxctl --root /data/adb/box internal upgrade-prepare --json >/dev/null 2>&1; then
+  if boxctl_install_daemon_start && /data/adb/box/bin/boxctl --root /data/adb/box internal upgrade-prepare --json >/dev/null 2>&1; then
     ui_print "  - 备份与重置完成；启动前需在 WebUI 确认升级"
   else
     ui_print "  ! Rust 升级准备失败，保留现有设置"
@@ -509,7 +438,9 @@ else
   ui_print "  ! legacy box.tool is sealed; use boxctl"
 fi
 
-[ -z "$(find /data/adb/box/bin -type f -name '*' ! -name '*.bak')" ] && sed -Ei 's/^description=(\[.*][[:space:]]*)?/description=[ 😱 模块已安装但需手动下载内核 ] /g' $MODPATH/module.prop
+if [ ! -x "/data/adb/box/bin/mihomo" ]; then
+  sed -i 's/^description=.*/description=[ 待组件初始化 ] 请重启后打开 KernelSU WebUI 初始化组件/' "$MODPATH/module.prop"
+fi
 
 if [ "$KSU" = "true" ]; then
   sed -i "s/name=.*/name=Box for KernelSU/g" $MODPATH/module.prop
@@ -518,7 +449,6 @@ elif [ "$APATCH" = "true" ]; then
 else
   sed -i "s/name=.*/name=Box for Magisk/g" $MODPATH/module.prop
 fi
-unzip -o "$ZIPFILE" 'webroot/*' -d "$MODPATH" >&2
 
 ui_print "- 清理残留文件"
 rm -rf /data/adb/box/bin/.bin $MODPATH/box $MODPATH/box_service.sh "$MODPATH/zashboard" "$MODPATH/default-config.yaml"

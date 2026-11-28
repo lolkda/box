@@ -19,6 +19,7 @@ use crate::doctor;
 use crate::download;
 use crate::error::{BoxError, ErrorCode, Result};
 use crate::events;
+use crate::initialization;
 use crate::install;
 use crate::lists;
 use crate::logs;
@@ -130,23 +131,25 @@ pub fn run(paths: Paths, socket: PathBuf) -> Result<()> {
     )?;
 
     let store = Arc::new(Mutex::new(store));
-    if let Err(error) = service::recover(&paths) {
-        eprintln!("boxctl service recovery failed: {error}");
+    if std::env::var("BOXCTL_INSTALLING").as_deref() != Ok("1") {
+        if let Err(error) = service::recover(&paths) {
+            eprintln!("boxctl service recovery failed: {error}");
+        }
+        let autostart_paths = paths.clone();
+        thread::spawn(move || boot_autostart(autostart_paths));
+        let capabilities_paths = paths.clone();
+        thread::spawn(move || {
+            let _ = network::warm_capabilities(&capabilities_paths);
+        });
+        let supervisor_paths = paths.clone();
+        thread::spawn(move || service::supervisor_loop(supervisor_paths));
+        let scheduler_paths = paths.clone();
+        thread::spawn(move || scheduler_loop(scheduler_paths));
+        let event_paths = paths.clone();
+        thread::spawn(move || events::control_loop(event_paths));
+        let disable_paths = paths.clone();
+        thread::spawn(move || module_disable_loop(disable_paths));
     }
-    let autostart_paths = paths.clone();
-    thread::spawn(move || boot_autostart(autostart_paths));
-    let capabilities_paths = paths.clone();
-    thread::spawn(move || {
-        let _ = network::warm_capabilities(&capabilities_paths);
-    });
-    let supervisor_paths = paths.clone();
-    thread::spawn(move || service::supervisor_loop(supervisor_paths));
-    let scheduler_paths = paths.clone();
-    thread::spawn(move || scheduler_loop(scheduler_paths));
-    let event_paths = paths.clone();
-    thread::spawn(move || events::control_loop(event_paths));
-    let disable_paths = paths.clone();
-    thread::spawn(move || module_disable_loop(disable_paths));
     while !SHUTDOWN.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _address)) => {
@@ -429,6 +432,29 @@ fn read_frame(reader: &mut BufReader<UnixStream>) -> Result<Option<String>> {
 }
 
 fn dispatch(store: &Arc<Mutex<SettingsStore>>, request: &Request) -> Result<(Value, Option<u64>)> {
+    if std::env::var("BOXCTL_INSTALLING").as_deref() == Ok("1")
+        && !matches!(
+            request.method.as_str(),
+            "settings.get"
+                | "settings.set"
+                | "settings.apply"
+                | "internal.upgrade_prepare"
+                | "status.get"
+                | "version.get"
+                | "logs.get"
+                | "task.list"
+                | "task.status"
+                | "task.logs"
+                | "init.status"
+                | "upgrade.status"
+                | "upgrade.confirm"
+        )
+    {
+        return Err(BoxError::new(
+            ErrorCode::Busy,
+            "模块安装准备中，暂不接受运行或下载操作",
+        ));
+    }
     match request.method.as_str() {
         "settings.get" => {
             ensure_empty_params(request)?;
@@ -786,6 +812,20 @@ fn dispatch(store: &Arc<Mutex<SettingsStore>>, request: &Request) -> Result<(Val
             let revision = bump_revision(store)?;
             Ok((data, Some(revision)))
         }
+        "init.status" => {
+            ensure_empty_params(request)?;
+            let paths = paths_for(store)?;
+            let data = initialization::status(&paths)?;
+            let revision = lock_store(store)?.revision();
+            Ok((data, Some(revision)))
+        }
+        "init.start" => {
+            let params = parse_params::<initialization::StartParams>(request)?;
+            let paths = paths_for(store)?;
+            let data = initialization::start(&paths, params)?;
+            let revision = bump_revision(store)?;
+            Ok((data, Some(revision)))
+        }
         "task.start" => {
             let params = parse_params::<task::StartParams>(request)?;
             let paths = paths_for(store)?;
@@ -971,9 +1011,8 @@ fn dispatch(store: &Arc<Mutex<SettingsStore>>, request: &Request) -> Result<(Val
                 }
             };
             let capabilities = network::cached_capabilities(store.paths());
-            let network_plan = capabilities.and_then(|_| {
-                service::load_network_plan(store.paths()).ok().flatten()
-            });
+            let network_plan =
+                capabilities.and_then(|_| service::load_network_plan(store.paths()).ok().flatten());
             let schedule = settings.as_ref().ok().and_then(|settings| {
                 schedule::status(
                     store.paths(),

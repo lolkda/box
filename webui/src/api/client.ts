@@ -4,6 +4,8 @@ import type {
   AppListsPayload,
   ConfigData,
   CoreConfigData,
+  CoreChoice,
+  InitializationStatus,
   MihomoStructuredConfig,
   LogsData,
   NetworkRulesApplyResult,
@@ -221,6 +223,9 @@ async function runJsonWithFile<T>(args: string[], payload: unknown): Promise<T> 
 }
 
 export const api = {
+  initStatus: () => runJson<InitializationStatus>(["init", "status", "--json"], 15_000),
+  initStart: (core: CoreChoice = "stable") => runJson<TaskInfo>(["init", "start", core, "--json"], 15_000),
+
   status: () => runJson<StatusData>(["status", "--json"], 15_000),
 
   service: (action: ServiceAction) => runJson<{ action: string; output: string }>(["service", action, "--json"]),

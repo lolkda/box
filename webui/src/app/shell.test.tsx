@@ -85,6 +85,37 @@ describe("AppShell", () => {
     expect(screen.queryByLabelText(/个任务运行中/)).not.toBeInTheDocument();
   });
 
+  it("shows a manual initialization nudge without auto-starting components or proxy", async () => {
+    const commands: string[] = [];
+    installKsuSpawnMock((command) => {
+      commands.push(command);
+      let data: unknown = {};
+      if (command.includes("'init' 'status'")) {
+        data = {
+          complete: false, core_present: false, core_choice: "stable", can_start: false,
+          start_check: "prerequisites", start_blockers: ["core missing"], active_task: null, last_task: null,
+          core_options: [
+            { id: "stable", label: "mihomo 稳定版", available: true, reason: null },
+            { id: "alpha", label: "mihomo Alpha", available: true, reason: null },
+            { id: "smart", label: "mihomo Smart", available: false, reason: "仅支持 aarch64" },
+          ],
+          components: ["core", "geox", "yq", "curl"].map((id) => ({
+            id, label: id, available: false, exists: false, state: "missing", version: null, detail: null,
+          })),
+        };
+      } else if (command.includes("'status' '--json'")) {
+        data = { running: false, pid: null, core: "mihomo", mode: "tproxy", config: "config.yaml", config_exists: true, subscriptions: 0, active_tasks: 0, control: { mode: "manual", desired: "stopped" } };
+      } else if (command.includes("'task' 'list'")) {
+        data = { items: [] };
+      }
+      return { stdout: JSON.stringify({ ok: true, data, meta: { version: 2 } }) };
+    });
+    renderApp();
+    expect(await screen.findByText("模块已安装，核心待初始化")).toBeInTheDocument();
+    expect(screen.getByText(/不会自动启动代理/)).toBeInTheDocument();
+    expect(commands.some((command) => command.includes("'init' 'start'") || command.includes("'service'"))).toBe(false);
+  });
+
   it("shows an upgrade message when ksu.spawn is unavailable", async () => {
     (window as Window & { ksu?: unknown }).ksu = { exec() {} };
     renderApp();

@@ -12,8 +12,34 @@
 本仓库主要提供：
 - 统一的 mihomo 代理核心运行管理
 - 多网络模式下的透明代理规则编排（TProxy / Redirect / Tun / Mixed / Enhance）
-- 订阅、Geo 资源、核心二进制与 WebUI 的统一维护脚本
+- 由 Rust 统一管理订阅、Geo 资源、核心二进制与组件初始化
 - 适配 Android Root 生态的模块化目录与服务生命周期管理
+
+## 安装与组件初始化
+
+模块 ZIP 已包含 Rust 管理底座、模块管理 WebUI、默认配置和 zashboard。**刷入模块时不再下载核心、GeoX、yq 或 curl，也不再询问下载项目或镜像。**
+
+1. 安装或升级模块后重启设备，打开 KernelSU → 模块 → Box for Root → WebUI。
+2. 在概览提示或“更多 → 组件初始化”进入初始化页；新安装默认普通 mihomo 稳定版，可选 Alpha 或 Smart（Smart 下载仅支持 aarch64）。
+3. 点击一次初始化，由 Rust 后台统筹一个核心、GeoX、yq 和 curl。页面可以关闭，重新打开后查看逐项状态和日志。
+4. 已有可用组件直接复用，已有核心不会被默认稳定版替换；未知或未通过检查的已有文件不会被隐式覆盖。失败、中断或取消后手动补齐，跳过仍可用的组件，不做跨重启断点续传或自动重下载。
+5. 下载等安全阶段可以取消；正式发布文件时后端拒绝取消。“已请求取消”仍可能正在安全停止，直到任务终态才算取消完成。
+6. 全套安装完成不等于代理已经运行。初始化不会自动启动代理或改开机自启；工具失败不额外禁止已具备本地前置条件的核心被手动启动，最终配置和网络健康由启动流程校验。
+
+下载沿用已有镜像和 GitHub Token 设置，初始化组件传输要求 HTTPS。默认配置可能获取在线规则，**不保证离线首次运行代理**。
+
+CLI 保留同一套后台能力：
+
+```sh
+su -c "/data/adb/box/bin/boxctl init status --json"
+su -c "/data/adb/box/bin/boxctl init start stable --json" # 或 alpha / smart
+su -c "/data/adb/box/bin/boxctl task list --json"
+su -c "/data/adb/box/bin/boxctl task cancel <任务ID> --json"
+```
+
+升级前会检查旧后台任务；任务未结束或旧管理 daemon 无法安全停止时中止安装，不先迁移用户数据。安装期临时 daemon 使用被动模式，不触发调度、自启、服务恢复或下载操作。
+
+行为契约及验证边界见[初始化规格](<docs/specs/webui-initialization.md>)。宿主测试和构建不能替代 KernelSU 实机安装、桥接、断网及重启验证。
 
 ## 主要目录
 
@@ -50,7 +76,7 @@ su -c "/data/adb/box/bin/boxctl sub update"
 
 ## 管理页面（KernelSU WebUI）
 
-模块自带管理页，入口是 KernelSU → 模块 → `Box for Root` 的 WebUI 按钮（`< >` 图标）。页面通过 KernelSU 的 `kernelsu.exec()` 以 root 调用 `boxctl`，无需额外常驻 HTTP 服务。
+模块自带管理页，入口是 KernelSU → 模块 → `Box for Root` 的 WebUI 按钮（`< >` 图标）。页面通过 KernelSU 的 `ksu.spawn()` 异步桥接以 root 调用 `boxctl`（需要提供该能力的 Manager，当前页面提示 3.3+），无需额外常驻 HTTP 服务。
 
 当前管理页是本次全链路重构版本：
 
@@ -61,7 +87,8 @@ su -c "/data/adb/box/bin/boxctl sub update"
 - 应用与网络：`package.list.cfg` / `gid.list.cfg` / `ap.list.cfg` 可视化清单
 - 设置：全部可编辑标量键、数组编辑器、应用包名选择与 GitHub Token 脱敏
 - 日志：自动刷新、级别过滤、搜索、复制与清空
-- 任务中心：订阅/内核等后台任务由 shell 托管，关闭页面后可恢复查看
+- 组件初始化：核心互斥选择、全套状态、逐项结果、手动补齐与阶段安全取消
+- 任务中心：订阅/内核/初始化等后台任务由 Rust 托管，关闭页面后可恢复查看
 - 危险操作：删除配置、清空日志、重置订阅、更新核心（均需二次确认）
 
 `boxctl --json` 统一返回 v2 包络。

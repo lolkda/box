@@ -1,4 +1,4 @@
-import { ChevronRight, Database, FileWarning, ListChecks, Network, ScrollText, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { ChevronRight, Database, Download, FileWarning, ListChecks, Network, ScrollText, Settings2, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Link } from "react-router-dom";
 import { useTasksQuery } from "../../api/queries";
 import { Badge } from "../../components/ui/badge";
@@ -6,6 +6,7 @@ import { Card, CardBody } from "../../components/ui/card";
 import { PageTitle } from "../../components/ui/page-title";
 
 const items = [
+  { to: "/initialize", title: "组件初始化", description: "Rust 后台安装核心、GeoX、yq 与 curl", icon: Download },
   { to: "/settings", title: "设置", description: "网络、代理、性能与更新选项", icon: Settings2 },
   { to: "/providers", title: "规则集", description: "规则来源、格式与更新间隔", icon: Database },
   { to: "/core-config", title: "核心配置", description: "mihomo 安全运行项与完整 YAML", icon: SlidersHorizontal },
