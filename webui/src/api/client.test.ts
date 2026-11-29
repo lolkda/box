@@ -52,6 +52,17 @@ describe("execCommand and initialization API", () => {
     });
   });
 
+  it("gives service operations an explicit finite timeout longer than thirty seconds", async () => {
+    const commands: string[] = [];
+    installKsuSpawnMock((command) => {
+      commands.push(command);
+      return { stdout: JSON.stringify({ ok: true, data: { action: "stop", status: { running: false, pid: null } } }) };
+    });
+    await expect(api.service("stop")).resolves.toMatchObject({ action: "stop", status: { running: false } });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain("'service' 'stop' '--timeout' '120s' '--json'");
+  });
+
   it("calls the initialization status and start commands without browser-side task chaining", async () => {
     const commands: string[] = [];
     installKsuSpawnMock((command) => {

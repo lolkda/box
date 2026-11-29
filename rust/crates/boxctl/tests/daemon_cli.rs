@@ -36,7 +36,7 @@ impl Daemon {
         }
         let child = command
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(root.join("daemon-test.log")).expect("daemon log"))
             .spawn()
             .expect("spawn daemon");
         let mut daemon = Self {
@@ -429,6 +429,120 @@ fn status_get_does_not_reprobe_firewall_capabilities() {
 
     drop(daemon);
     fs::remove_dir_all(probe_root).expect("remove fake command directory");
+}
+
+#[test]
+fn timed_out_stop_continues_and_rejects_overlapping_service_requests() {
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "release");
+        }
+    }
+    let fixture = temp_root();
+    let bin = fixture.join("bin");
+    fs::create_dir_all(&bin).expect("fake bin");
+    let entered = fixture.join("cleanup-entered");
+    let release = fixture.join("cleanup-release");
+    let gate = ReleaseOnDrop(release.clone());
+    for name in ["iptables", "ip6tables"] {
+        let executable = bin.join(name);
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "-w" ] && [ "$2" = "10" ] && [ "$5" = "-S" ]; then
+  : > '{}'
+  attempt=0
+  while [ ! -f '{}' ] && [ "$attempt" -lt 1000 ]; do
+    /bin/sleep 0.01
+    attempt=$((attempt + 1))
+  done
+  [ -f '{}' ] || exit 2
+fi
+for arg in "$@"; do
+  case "$arg" in -D|-F|-X) echo 'No chain/target/match by that name' >&2; exit 1;; esac
+done
+exit 0
+"#,
+                entered.display(),
+                release.display(),
+                release.display()
+            ),
+        )
+        .expect("fake firewall");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    // No real host firewall/routing/sysctl commands are reachable from this daemon.
+    for name in ["ip", "nft", "sysctl"] {
+        let executable = bin.join(name);
+        fs::write(
+            &executable,
+            "#!/bin/sh\necho 'No such file or directory' >&2\nexit 1\n",
+        )
+        .expect("fake utility");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let daemon = Daemon::start_with_path(Some(&bin));
+    let (code, response, stderr) = cli(
+        &daemon.socket,
+        &["service", "stop", "--timeout", "50ms", "--json"],
+    );
+    assert_eq!(code, 9, "{response}; {stderr}");
+    assert_eq!(response["error"]["code"], "E_TIMEOUT");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !entered.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(entered.exists(), "stop did not enter cleanup");
+    let progress = daemon.request("status.get", json!({}));
+    assert_eq!(progress["data"]["phase"], "switching", "{progress}");
+    assert_eq!(progress["data"]["action"], "stop");
+    let txid = progress["data"]["txid"]
+        .as_str()
+        .expect("stop txid")
+        .to_string();
+    for method in [
+        "service.start",
+        "service.stop",
+        "service.restart",
+        "service.reload",
+    ] {
+        let response = daemon.request(method, json!({}));
+        assert_eq!(response["error"]["code"], "E_BUSY", "{method}: {response}");
+    }
+    assert_eq!(
+        daemon.request("status.get", json!({}))["data"]["txid"],
+        txid
+    );
+    fs::write(&release, "release").expect("release cleanup");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let final_status = loop {
+        let status = daemon.request("status.get", json!({}));
+        if status["data"]["phase"] == "applied" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "stop did not finish: {status}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(final_status["data"]["running"], false);
+    assert_eq!(final_status["data"]["action"], "stop");
+    assert_eq!(final_status["data"]["txid"], txid);
+    assert!(final_status["data"]["last_error"].is_null());
+    let log = fs::read_to_string(daemon.root.join("daemon-test.log")).expect("diagnostic log");
+    assert!(
+        log.contains(&format!(
+            "service stop {txid}: network cleanup completed in"
+        )),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("service stop {txid}: core exit completed in")),
+        "{log}"
+    );
+    drop(daemon);
+    drop(gate);
+    fs::remove_dir_all(fixture).expect("remove fixture");
 }
 
 #[test]

@@ -13,8 +13,8 @@ import {
   Square,
   RadioTower,
 } from "lucide-react";
-import { api } from "../../api/client";
-import type { ServiceAction } from "../../api/types";
+import { api, ApiError } from "../../api/client";
+import type { ServiceAction, StatusData } from "../../api/types";
 import { queryKeys, useInitializationQuery, useStatusQuery } from "../../api/queries";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -33,28 +33,50 @@ const actionLabels: Record<ServiceAction, string> = {
 };
 
 export function OverviewPage() {
-  const statusQuery = useStatusQuery({ live: true });
+  const [pendingAction, setPendingAction] = useState<ServiceAction | null>(null);
+  const statusQuery = useStatusQuery({ live: true, busy: pendingAction !== null });
   const initializationQuery = useInitializationQuery();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const toast = useToast();
-  const [pendingAction, setPendingAction] = useState<ServiceAction | null>(null);
   const [switchingControl, setSwitchingControl] = useState(false);
 
   const runAction = async (action: ServiceAction) => {
     setPendingAction(action);
     try {
-      await api.service(action);
+      const result = await api.service(action);
+      if (result.status) {
+        queryClient.setQueryData<StatusData>(queryKeys.status, (previous) => previous ? { ...previous, ...result.status } : previous);
+      }
       toast({ title: `服务${actionLabels[action]}成功`, tone: "success" });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.status });
     } catch (error) {
-      toast({
-        title: `服务${actionLabels[action]}失败`,
-        description: getErrorMessage(error),
-        tone: "error",
-      });
+      if (error instanceof ApiError && error.code === "E_TIMEOUT") {
+        toast({
+          title: `${actionLabels[action]}结果待确认`,
+          description: "后台可能仍在处理，正在刷新实际状态，请勿重复操作。",
+          tone: "info",
+        });
+      } else if (error instanceof ApiError && error.code === "E_BUSY") {
+        toast({
+          title: "已有服务操作正在执行",
+          description: "本次请求未执行，正在刷新实际状态，请等待当前操作完成。",
+          tone: "info",
+        });
+      } else {
+        toast({
+          title: `服务${actionLabels[action]}失败`,
+          description: getErrorMessage(error),
+          tone: "error",
+        });
+      }
     } finally {
-      setPendingAction(null);
+      // A reply timeout does not cancel the daemon transaction. Refresh on every
+      // outcome instead of leaving the last running snapshot after an error.
+      try {
+        await queryClient.invalidateQueries({ queryKey: queryKeys.status });
+      } finally {
+        setPendingAction(null);
+      }
     }
   };
 
@@ -73,6 +95,13 @@ export function OverviewPage() {
   };
 
   const status = statusQuery.data;
+  const backgroundBusy = Boolean(status?.phase && ["preparing", "switching", "verifying", "rolling_back"].includes(status.phase));
+  const serviceBusy = pendingAction !== null || backgroundBusy;
+  const activeAction = pendingAction ?? (backgroundBusy ? status?.action : null);
+  const statusLabel = serviceBusy
+    ? (activeAction && actionLabels[activeAction] ? `正在${actionLabels[activeAction]}` : "正在处理")
+    : (status?.running ? "运行中" : "已停止");
+  const actionsDisabled = serviceBusy || switchingControl || Boolean(statusQuery.error);
 
   return (
     <div className="space-y-4">
@@ -107,11 +136,21 @@ export function OverviewPage() {
       ) : null}
       {statusQuery.isLoading ? (
         <PageSkeleton />
-      ) : statusQuery.error ? (
+      ) : statusQuery.error && !status ? (
         <ErrorState error={statusQuery.error} onRetry={() => void statusQuery.refetch()} />
       ) : status ? (
         <>
           <Card className="overflow-hidden">
+            {statusQuery.error ? (
+              <div role="status" className="border-b border-warning/30 bg-warning-soft px-4 py-3 text-xs text-warning">
+                状态刷新失败，以下为上次读取的状态。请刷新概览确认结果。
+              </div>
+            ) : null}
+            {status.last_error && !serviceBusy ? (
+              <div role="alert" className="border-b border-danger/30 bg-danger-soft px-4 py-3 text-xs text-danger">
+                上次服务操作异常：{status.last_error}
+              </div>
+            ) : null}
             <div className="relative overflow-hidden bg-gradient-to-br from-primary/10 via-surface to-surface px-4 pb-4 pt-5">
               <div className="absolute -right-10 -top-12 h-36 w-36 rounded-full bg-primary/10 blur-2xl" aria-hidden />
               <div className="relative flex items-start justify-between gap-3">
@@ -124,15 +163,15 @@ export function OverviewPage() {
                         status.running ? "bg-success shadow-[0_0_0_4px_var(--color-success-soft)]" : "bg-fg-subtle",
                       )}
                     />
-                    <h2 className="text-2xl font-semibold tracking-tight">{status.running ? "运行中" : "已停止"}</h2>
+                    <h2 className="text-2xl font-semibold tracking-tight">{statusLabel}</h2>
                   </div>
                   <p className="mt-1 text-xs text-fg-muted">
                     {status.core} · {status.mode} · PID {status.pid ?? "-"} ·{" "}
                     {status.control?.mode === "manual" ? "手动控制" : "自动控制"}
                   </p>
                 </div>
-                <Badge tone={status.running ? "success" : "neutral"} className="mt-1">
-                  {status.running ? "服务正常" : "服务停止"}
+                <Badge tone={serviceBusy ? "info" : status.last_error ? "danger" : status.running ? "success" : "neutral"} className="mt-1">
+                  {serviceBusy ? "处理中" : status.last_error ? "操作异常" : status.running ? "服务正常" : "服务停止"}
                 </Badge>
               </div>
 
@@ -160,7 +199,7 @@ export function OverviewPage() {
                 size="sm"
                 variant="primary"
                 loading={pendingAction === "start"}
-                disabled={status.running || Boolean(pendingAction)}
+                disabled={status.running || actionsDisabled}
                 onClick={() => void runAction("start")}
                 icon={<Play size={14} />}
               >
@@ -170,7 +209,7 @@ export function OverviewPage() {
                 size="sm"
                 variant="secondary"
                 loading={pendingAction === "stop"}
-                disabled={!status.running || Boolean(pendingAction)}
+                disabled={!status.running || actionsDisabled}
                 onClick={() => void runAction("stop")}
                 icon={<Square size={13} />}
               >
@@ -180,7 +219,7 @@ export function OverviewPage() {
                 size="sm"
                 variant="secondary"
                 loading={pendingAction === "restart"}
-                disabled={!status.running || Boolean(pendingAction)}
+                disabled={!status.running || actionsDisabled}
                 onClick={() => void runAction("restart")}
                 icon={<RotateCw size={14} />}
               >
@@ -190,7 +229,7 @@ export function OverviewPage() {
                 size="sm"
                 variant="secondary"
                 loading={pendingAction === "reload"}
-                disabled={!status.running || Boolean(pendingAction)}
+                disabled={!status.running || actionsDisabled}
                 onClick={() => void runAction("reload")}
                 icon={<RefreshCcw size={14} />}
               >
@@ -208,7 +247,7 @@ export function OverviewPage() {
                   size="sm"
                   variant="secondary"
                   loading={switchingControl}
-                  disabled={switchingControl}
+                  disabled={switchingControl || serviceBusy}
                   onClick={() => void setControlMode("auto")}
                 >
                   切回自动
@@ -218,7 +257,7 @@ export function OverviewPage() {
                   size="sm"
                   variant="secondary"
                   loading={switchingControl}
-                  disabled={switchingControl}
+                  disabled={switchingControl || serviceBusy}
                   onClick={() => void setControlMode("manual")}
                 >
                   切回手动

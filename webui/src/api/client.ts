@@ -228,7 +228,9 @@ export const api = {
 
   status: () => runJson<StatusData>(["status", "--json"], 15_000),
 
-  service: (action: ServiceAction) => runJson<{ action: string; output: string }>(["service", action, "--json"]),
+  service: (action: ServiceAction) => runJson<{ action: string; status?: Pick<StatusData, "running" | "pid" | "phase" | "action" | "txid" | "last_error"> }>(
+    ["service", action, "--timeout", "120s", "--json"], 125_000,
+  ),
 
   setControlAuto: () => runJson<{ mode: string; desired: string }>(["internal", "control-auto", "--json"]),
   setControlManual: () => runJson<{ mode: string; desired: string }>(["internal", "control-manual", "--json"]),

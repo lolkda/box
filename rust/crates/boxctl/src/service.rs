@@ -27,6 +27,7 @@ const CORE_NOFILE_LIMIT: u64 = 1_000_000;
 #[derive(Debug, Clone)]
 struct Tx {
     txid: String,
+    action: String,
     dir: std::path::PathBuf,
     candidate: std::path::PathBuf,
 }
@@ -39,15 +40,46 @@ pub fn status(paths: &Paths) -> Result<Value> {
         "running": running,
         "pid": pid.filter(|pid| core_alive(paths, *pid)),
         "txid": state.get("txid").cloned().unwrap_or(Value::Null),
+        "action": state.get("action").cloned().unwrap_or(Value::Null),
         "phase": state.get("phase").cloned().unwrap_or_else(|| json!("idle")),
         "last_error": state.get("last_error").cloned().unwrap_or(Value::Null),
         "manual": state.get("phase").and_then(Value::as_str) == Some("manual")
     }))
 }
 
+pub(crate) struct ServiceOperation<'a> {
+    paths: &'a Paths,
+    _lock: util::FileLockGuard,
+}
+
+impl ServiceOperation<'_> {
+    pub(crate) fn start(&self) -> Result<Value> {
+        let mut runner = network::SystemRunner;
+        start_with_window(self.paths, DEFAULT_HEALTH_WINDOW, &mut runner, None)
+    }
+
+    pub(crate) fn stop(&self) -> Result<Value> {
+        stop_internal(self.paths, true)
+    }
+}
+
+pub(crate) fn lock_operation(paths: &Paths) -> Result<ServiceOperation<'_>> {
+    let lock =
+        util::lock_exclusive(&paths.run_dir.join("service.lock"), false).map_err(|error| {
+            if error.code == ErrorCode::Busy {
+                BoxError::new(
+                    ErrorCode::Busy,
+                    "a service operation is already in progress",
+                )
+            } else {
+                error
+            }
+        })?;
+    Ok(ServiceOperation { paths, _lock: lock })
+}
+
 pub fn start(paths: &Paths) -> Result<Value> {
-    let mut runner = network::SystemRunner;
-    start_with_window(paths, DEFAULT_HEALTH_WINDOW, &mut runner, None)
+    lock_operation(paths)?.start()
 }
 
 fn start_with_window(
@@ -86,12 +118,24 @@ fn start_with_window(
     let tx = begin_tx(paths, "start")?;
     set_phase(paths, &tx, "preparing", None)?;
     let mode = selected_mode(paths);
-    if !matches!(mode.as_deref(), Some("tun") | Some("mixed")) {
-        disable_tun_candidate(paths, &tx.candidate)?;
-    } else if mode.as_deref() == Some("mixed") {
-        enable_tun_candidate(paths, &tx.candidate)?;
+    let prepared = (|| -> Result<()> {
+        if !matches!(mode.as_deref(), Some("tun") | Some("mixed")) {
+            disable_tun_candidate(paths, &tx.candidate)?;
+        } else if mode.as_deref() == Some("mixed") {
+            enable_tun_candidate(paths, &tx.candidate)?;
+        }
+        prepare_candidate(paths, &tx.candidate, mode.as_deref())
+    })();
+    if let Err(error) = prepared {
+        // A completed failed request must not leave the overview showing an
+        // active preparation after the service-operation guard has been released.
+        let _ = fail_manual(
+            paths,
+            &tx,
+            error.detail.as_deref().unwrap_or(&error.message),
+        );
+        return Err(error);
     }
-    prepare_candidate(paths, &tx.candidate, mode.as_deref())?;
     if !check_candidate(paths, &tx.candidate) {
         fail_manual(paths, &tx, "core config validation failed")?;
         return Err(BoxError::new(
@@ -246,8 +290,10 @@ fn start_with_window(
 }
 
 pub fn start_for_restart(paths: &Paths) -> Result<Value> {
+    let _operation = lock_operation(paths)?;
     let previous = control(paths);
-    let result = start(paths);
+    let mut runner = network::SystemRunner;
+    let result = start_with_window(paths, DEFAULT_HEALTH_WINDOW, &mut runner, None);
     if result.is_ok() {
         let mode = previous["mode"].as_str().unwrap_or("auto");
         let _ = write_control(paths, mode, "running");
@@ -256,8 +302,7 @@ pub fn start_for_restart(paths: &Paths) -> Result<Value> {
 }
 
 pub fn stop(paths: &Paths) -> Result<Value> {
-    let mut runner = network::SystemRunner;
-    stop_internal_with_runner(paths, true, &mut runner)
+    lock_operation(paths)?.stop()
 }
 
 fn stop_internal(paths: &Paths, interrupt_tasks: bool) -> Result<Value> {
@@ -271,12 +316,19 @@ fn stop_internal_with_runner(
     runner: &mut dyn network::Runner,
 ) -> Result<Value> {
     let tx = begin_tx(paths, "stop")?;
+    let started = Instant::now();
     set_phase(paths, &tx, "switching", None)?;
+    eprintln!("boxctl service stop {}: network cleanup started", tx.txid);
     // Clean up network rules BEFORE stopping the core (module-service-stop-cleanup R-002).
     // If cleanup fails, abort stop and leave core running so transparent proxy does not blackhole traffic.
     let rules_cleaned = match cleanup_all_network(paths, runner) {
         Ok(cleaned) => cleaned,
         Err(error) => {
+            eprintln!(
+                "boxctl service stop {}: network cleanup failed after {}ms: {error}",
+                tx.txid,
+                started.elapsed().as_millis()
+            );
             let _ = fail_manual(
                 paths,
                 &tx,
@@ -285,6 +337,11 @@ fn stop_internal_with_runner(
             return Err(error);
         }
     };
+    eprintln!(
+        "boxctl service stop {}: network cleanup completed in {}ms",
+        tx.txid,
+        started.elapsed().as_millis()
+    );
     // Restore IPv6 sysctl / unreachable rule if previously disabled.
     network::restore_ipv6_policy(runner);
     let _ = util::remove_file_if_exists(&paths.event_stop);
@@ -293,6 +350,8 @@ fn stop_internal_with_runner(
     if interrupt_tasks {
         let _ = crate::task::interrupt_all(paths);
     }
+    let exiting = Instant::now();
+    eprintln!("boxctl service stop {}: core exit started", tx.txid);
     let pid = read_pid(paths)?;
     if let Some(pid) = pid {
         if core_alive(paths, pid) {
@@ -318,6 +377,12 @@ fn stop_internal_with_runner(
     kill_orphan_cores(paths, pid);
     let _ = util::remove_file_if_exists(&paths.box_pid);
     set_phase(paths, &tx, "applied", None)?;
+    eprintln!(
+        "boxctl service stop {}: core exit completed in {}ms; total {}ms",
+        tx.txid,
+        exiting.elapsed().as_millis(),
+        started.elapsed().as_millis()
+    );
     Ok(json!({
         "action": "stop",
         "status": status(paths)?,
@@ -327,10 +392,12 @@ fn stop_internal_with_runner(
 }
 
 pub fn restart(paths: &Paths) -> Result<Value> {
+    let _operation = lock_operation(paths)?;
     // A restart can be requested by a running sub-update task. Do not cancel
     // that task just to reload the core; explicit stop still interrupts tasks.
     stop_internal(paths, false)?;
-    start(paths)
+    let mut runner = network::SystemRunner;
+    start_with_window(paths, DEFAULT_HEALTH_WINDOW, &mut runner, None)
 }
 
 fn reload_url(endpoint: &str) -> Result<String> {
@@ -358,6 +425,7 @@ fn reload_url(endpoint: &str) -> Result<String> {
 }
 
 pub fn reload(paths: &Paths) -> Result<Value> {
+    let _operation = lock_operation(paths)?;
     // Stage and prepare a fresh candidate config so Mihomo reloads the latest
     // config.yaml + settings without modifying the user's source config.yaml.
     let candidate_path = stage_reload_candidate(paths)?;
@@ -554,8 +622,11 @@ fn health_check(config: &Path) -> Result<()> {
 }
 
 fn cleanup_all_network(paths: &Paths, runner: &mut dyn network::Runner) -> Result<bool> {
+    // Remove observed references before any plan attempts to delete a chain.
+    // This also works when settings have changed or gone missing since start.
+    let stale_cleaned = network::cleanup_stale(runner)?;
     if !paths.settings.is_file() {
-        return Ok(false);
+        return Ok(stale_cleaned);
     }
     let store = SettingsStore::open(paths.clone())?;
     let mut settings = Value::Object(store.load()?);
@@ -569,7 +640,7 @@ fn cleanup_all_network(paths: &Paths, runner: &mut dyn network::Runner) -> Resul
         rules.as_ref(),
         runner,
     )?;
-    Ok(network::cleanup_stale(runner) || cleaned)
+    Ok(stale_cleaned || cleaned)
 }
 
 pub fn load_network_plan(paths: &Paths) -> Result<Option<network::Plan>> {
@@ -671,6 +742,7 @@ pub fn apply_network_rules(
     paths: &Paths,
     previous: Option<&network_rules::Document>,
 ) -> Result<Value> {
+    let _operation = lock_operation(paths)?;
     let store = SettingsStore::open(paths.clone())?;
     let mut settings = Value::Object(store.load()?);
     enrich_network_settings(paths, &mut settings);
@@ -932,7 +1004,7 @@ pub fn supervisor_loop(paths: Paths) {
             }
             SupervisorAction::SkipManual => continue,
             SupervisorAction::Exhausted => {
-                let _ = write_manual_state(&paths, "supervisor retries exhausted");
+                let _ = record_supervisor_exhausted(&paths);
                 continue;
             }
             SupervisorAction::Restart => {}
@@ -943,18 +1015,36 @@ pub fn supervisor_loop(paths: Paths) {
             failures = 0;
             continue;
         }
-        match start_for_restart(&paths) {
-            Ok(_) => {
-                failures = 0;
-            }
-            Err(_) => {
-                failures += 1;
-                if failures >= 5 {
-                    let _ = write_manual_state(&paths, "supervisor retries exhausted");
-                }
+        supervisor_restart_attempt(&paths, &mut failures);
+    }
+}
+
+fn supervisor_restart_attempt(paths: &Paths, failures: &mut u32) {
+    match start_for_restart(paths) {
+        Ok(_) => *failures = 0,
+        // Lock contention means this attempt never ran. Do not exhaust retries
+        // or overwrite the transaction owned by another service operation.
+        Err(error) if error.code == ErrorCode::Busy => {}
+        Err(_) => {
+            *failures = failures.saturating_add(1);
+            if *failures >= 5 {
+                let _ = record_supervisor_exhausted(paths);
             }
         }
     }
+}
+
+fn record_supervisor_exhausted(paths: &Paths) -> Result<()> {
+    let _operation = lock_operation(paths)?;
+    let current = status(paths)?;
+    let phase = current["phase"].as_str();
+    if read_intent(paths).as_deref() == Some("running")
+        && current["running"].as_bool() == Some(false)
+        && phase != Some("manual")
+    {
+        write_manual_state(paths, "supervisor retries exhausted")?;
+    }
+    Ok(())
 }
 
 fn backoff_seconds(failures: u32) -> u64 {
@@ -1477,6 +1567,7 @@ fn begin_tx(paths: &Paths, action: &str) -> Result<Tx> {
     write_json(&dir.join("manifest.json"), &manifest)?;
     Ok(Tx {
         txid,
+        action: action.to_string(),
         dir,
         candidate,
     })
@@ -1485,6 +1576,7 @@ fn begin_tx(paths: &Paths, action: &str) -> Result<Tx> {
 fn set_phase(paths: &Paths, tx: &Tx, phase: &str, error: Option<&str>) -> Result<()> {
     let state = json!({
         "txid": tx.txid,
+        "action": tx.action,
         "phase": phase,
         "updated_at": util::format_unix_utc(util::now_ms() / 1000),
         "last_error": error
@@ -1981,7 +2073,7 @@ mod tests {
 
     use super::{
         backoff_seconds, health_check, recover, reload, reload_url, start_for_restart,
-        start_with_window, status, stop,
+        start_with_window, status,
     };
     use crate::network::Runner;
     use crate::paths::Paths;
@@ -2243,6 +2335,30 @@ while :; do sleep 0.1; done
     }
 
     #[test]
+    fn service_operations_reject_overlapping_transactions() {
+        let root = temp_root();
+        let paths = Paths::new(root.clone());
+        let operation = super::lock_operation(&paths).expect("hold service lock");
+        for action in [
+            super::start,
+            super::stop,
+            super::restart,
+            super::reload,
+            super::start_for_restart,
+        ] {
+            let error = action(&paths).expect_err("overlapping service transaction");
+            assert_eq!(error.code, crate::error::ErrorCode::Busy);
+        }
+        assert!(
+            !paths.service_state.exists(),
+            "busy requests must not overwrite transaction state"
+        );
+        drop(operation);
+        drop(super::lock_operation(&paths).expect("lock released"));
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    #[test]
     fn stop_aborts_and_keeps_core_when_cleanup_fails() {
         struct FailCleanupRunner;
         impl Runner for FailCleanupRunner {
@@ -2278,6 +2394,39 @@ while :; do sleep 0.1; done
         assert_eq!(err.code, crate::error::ErrorCode::Command);
         // Core MUST still be alive!
         assert_eq!(status(&paths).expect("status")["running"], true);
+        struct FailInventoryRunner(&'static str);
+        impl Runner for FailInventoryRunner {
+            fn run(&mut self, _command: &str, _args: &[String]) -> crate::error::Result<()> {
+                panic!("failed inventory must not issue mutations")
+            }
+            fn capture(
+                &mut self,
+                _command: &str,
+                _args: &[String],
+            ) -> crate::error::Result<Option<String>> {
+                Err(crate::error::BoxError::new(
+                    crate::error::ErrorCode::Command,
+                    self.0,
+                ))
+            }
+        }
+        for message in [
+            "Resource temporarily unavailable (os error 11)",
+            "Couldn't load match 'owner': No such file or directory",
+        ] {
+            let error =
+                super::stop_internal_with_runner(&paths, false, &mut FailInventoryRunner(message))
+                    .expect_err("failed inventory must abort stop");
+            assert_eq!(error.code, crate::error::ErrorCode::Command);
+            let failed = status(&paths).expect("failed status");
+            assert_eq!(failed["running"], true);
+            assert_eq!(failed["phase"], "manual");
+            assert_eq!(failed["action"], "stop");
+            assert!(failed["last_error"]
+                .as_str()
+                .expect("stop error")
+                .contains(message));
+        }
         super::stop_internal_with_runner(&paths, false, &mut NoopRunner).expect("cleanup stop");
         let _ = fs::remove_dir_all(root);
     }
@@ -2344,6 +2493,91 @@ while :; do sleep 0.1; done
         assert!(text.contains("find-process-mode: off"), "{text}");
         assert!(!text.contains("find-process-mode: always"), "{text}");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supervisor_busy_attempts_do_not_exhaust_retries_or_replace_transactions() {
+        let root = temp_root();
+        let paths = Paths::new(root.clone());
+        super::set_intent(&paths, "running").expect("intent");
+        fs::write(
+            &paths.service_state,
+            r#"{"txid":"owned","action":"stop","phase":"switching","last_error":null}"#,
+        )
+        .expect("state");
+        let operation = super::lock_operation(&paths).expect("operation");
+        let mut failures = 0;
+        for _ in 0..10 {
+            super::supervisor_restart_attempt(&paths, &mut failures);
+        }
+        assert_eq!(failures, 0);
+        assert_eq!(status(&paths).expect("status")["txid"], "owned");
+        assert_eq!(
+            super::record_supervisor_exhausted(&paths)
+                .expect_err("busy exhaustion")
+                .code,
+            crate::error::ErrorCode::Busy
+        );
+        drop(operation);
+        super::record_supervisor_exhausted(&paths)
+            .expect("failed phase with free lock is exhausted");
+        assert_eq!(status(&paths).expect("status")["phase"], "manual");
+        fs::write(
+            &paths.service_state,
+            r#"{"txid":"previous","phase":"idle","last_error":null}"#,
+        )
+        .expect("idle state");
+        super::set_intent(&paths, "stopped").expect("stopped intent");
+        super::record_supervisor_exhausted(&paths).expect("recheck stopped intent");
+        assert_eq!(status(&paths).expect("status")["phase"], "idle");
+        super::set_intent(&paths, "running").expect("running intent");
+        super::record_supervisor_exhausted(&paths).expect("real exhaustion");
+        assert_eq!(status(&paths).expect("status")["phase"], "manual");
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    #[test]
+    fn preparation_failure_does_not_leave_progress_running() {
+        let root = temp_root();
+        let paths = Paths::new(root.clone());
+        fs::write(
+            &paths.settings,
+            r#"{"network_mode":"tproxy","auto_modify_config":"true"}"#,
+        )
+        .expect("live settings");
+        fs::write(&paths.config, "dns: [unterminated\n").expect("invalid candidate");
+        let error = start_with_window(&paths, Duration::from_millis(100), &mut NoopRunner, None)
+            .expect_err("preparation error");
+        assert_eq!(error.code, crate::error::ErrorCode::Validation);
+        let failed = status(&paths).expect("failed state");
+        assert_eq!(failed["phase"], "manual");
+        assert_eq!(failed["running"], false);
+        assert_eq!(failed["action"], "start");
+        assert!(failed["last_error"].is_string());
+        fs::remove_dir_all(root).expect("remove root");
+    }
+
+    #[test]
+    fn supervisor_exhaustion_ends_unlocked_preparation_progress() {
+        let root = temp_root();
+        let paths = Paths::new(root.clone());
+        super::set_intent(&paths, "running").expect("intent");
+        // A persisted preparation left by an older failed/interrupted request
+        // has no current lock owner and must not remain indefinitely in progress.
+        fs::write(
+            &paths.service_state,
+            r#"{"phase":"preparing","txid":"aborted","last_error":null}"#,
+        )
+        .expect("aborted state");
+        super::record_supervisor_exhausted(&paths).expect("exhausted preparation");
+        let exhausted = status(&paths).expect("exhausted state");
+        assert_eq!(exhausted["phase"], "manual");
+        assert_eq!(exhausted["running"], false);
+        assert!(exhausted["last_error"]
+            .as_str()
+            .expect("error")
+            .contains("supervisor retries exhausted"));
+        fs::remove_dir_all(root).expect("remove root");
     }
 
     #[test]
@@ -2562,12 +2796,12 @@ while :; do sleep 0.1; done
         let paths = Paths::new(root.clone());
         start_with_window(&paths, Duration::from_millis(100), &mut NoopRunner, None)
             .expect("initial start");
-        stop(&paths).expect("stop");
+        super::stop_internal_with_runner(&paths, true, &mut NoopRunner).expect("stop");
         super::write_control(&paths, "auto", "running").expect("auto control");
         start_for_restart(&paths).expect("restart");
         assert_eq!(super::control(&paths)["mode"], "auto");
         assert_eq!(super::control(&paths)["desired"], "running");
-        stop(&paths).expect("final stop");
+        super::stop_internal_with_runner(&paths, true, &mut NoopRunner).expect("final stop");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2614,7 +2848,8 @@ while :; do sleep 0.1; done
         let running = status(&paths).expect("status");
         assert_eq!(running["running"], true);
         assert!(root.join("state/tx").is_dir());
-        let stopped = stop(&paths).expect("stop");
+        let stopped =
+            super::stop_internal_with_runner(&paths, true, &mut NoopRunner).expect("stop");
         assert_eq!(stopped["status"]["running"], false);
         assert_eq!(stopped["warnings"].as_array().map(Vec::len), Some(0));
         assert_eq!(super::control(&paths)["mode"], "manual");

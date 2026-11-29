@@ -1,0 +1,158 @@
+{
+  "target": "authorized-local-device",
+  "device": {
+    "model": "PKX110",
+    "api_level": 36,
+    "selinux": "Enforcing"
+  },
+  "boxctl_sha256": "cb426c66950e88d9bb82fa585cfbccce75a424d4a7d4e7d74e143449055f7cb6",
+  "cli_default_stop": {
+    "name": "stop-default",
+    "exit": 0,
+    "elapsed_ms": 4203,
+    "duration_ms": 4100,
+    "ok": true,
+    "action": "stop",
+    "running": false,
+    "phase": "applied",
+    "txid": "1795969993988-26828"
+  },
+  "cli_short_timeout": {
+    "name": "stop-short",
+    "exit": 9,
+    "elapsed_ms": 87,
+    "duration_ms": 0,
+    "ok": false,
+    "code": "E_TIMEOUT"
+  },
+  "overlapping_stop": {
+    "name": "stop-concurrent",
+    "exit": 6,
+    "elapsed_ms": 111,
+    "duration_ms": 0,
+    "ok": false,
+    "code": "E_BUSY"
+  },
+  "short_timeout_transaction": {
+    "txid": "1795970008744-26828",
+    "stable_txid": true,
+    "observations": [
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": true,
+        "phase": "switching"
+      },
+      {
+        "running": false,
+        "phase": "applied"
+      }
+    ],
+    "final_last_error": null,
+    "cleanup_ms": 3180,
+    "core_exit_ms": 179,
+    "transaction_ms": 3405
+  },
+  "default_stop_phases": {
+    "cleanup_ms": 3823,
+    "core_exit_ms": 186,
+    "transaction_ms": 4084
+  },
+  "restoration_after_native_test": {
+    "running": false,
+    "control": {
+      "mode": "manual",
+      "desired": "stopped"
+    },
+    "active_tasks": 0,
+    "configuration_hash_unchanged": true,
+    "settings_hash_unchanged": true,
+    "supervisor_running": true
+  },
+  "webui_acceptance": {
+    "state": "passed",
+    "surface": "KernelSU Box module WebUI at mui.kernelsu.org/index.html; deployed script index-C0nA0OVf.js",
+    "baseline": {
+      "status_text": "已停止",
+      "start_enabled": true,
+      "stop_restart_reload_disabled": true
+    },
+    "start": {
+      "busy_text": [
+        "正在启动"
+      ],
+      "all_action_buttons_disabled": true,
+      "completed_after_ms": 9408,
+      "completed_status_text": "运行中",
+      "badge": "服务正常"
+    },
+    "stop": {
+      "busy_text": [
+        "正在停止"
+      ],
+      "all_action_buttons_disabled": true,
+      "completed_after_ms": 2974,
+      "completed_status_text": "已停止",
+      "daemon_cleanup_ms": 2429,
+      "daemon_core_exit_ms": 180,
+      "daemon_transaction_ms": 2638
+    },
+    "error_text_seen": [],
+    "final_cli_state": {
+      "running": false,
+      "phase": "applied",
+      "action": "stop",
+      "last_error": null,
+      "control": {
+        "desired": "stopped",
+        "mode": "manual"
+      },
+      "active_tasks": 0
+    }
+  },
+  "post_acceptance_observation": {
+    "note": "Acceptance ended with the core stopped (verified 02:18). At 02:19:23 an external start request set control to manual/running; it was not issued by the acceptance script, which had already exited, and the service was left untouched.",
+    "observed_state": {
+      "running": true,
+      "phase": "applied",
+      "action": "start",
+      "last_error": null,
+      "control": {
+        "mode": "manual",
+        "desired": "running"
+      },
+      "active_tasks": 0
+    },
+    "schedule_involved": false
+  }
+}

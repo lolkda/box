@@ -180,7 +180,26 @@ fn boot_autostart(paths: Paths) {
     if std::env::var("BOXCTL_BOOT_AUTOSTART").as_deref() != Ok("1") {
         return;
     }
+    let initial_txid = service::status(&paths)
+        .ok()
+        .map(|status| status["txid"].clone())
+        .unwrap_or(Value::Null);
     thread::sleep(std::time::Duration::from_secs(1));
+    let operation = loop {
+        match service::lock_operation(&paths) {
+            Ok(operation) => break operation,
+            Err(error) if error.code == ErrorCode::Busy => {
+                if SHUTDOWN.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(error) => {
+                eprintln!("boxctl boot operation failed: {error}");
+                return;
+            }
+        }
+    };
     // Honor Root manager module disable flag (legacy start.sh / box.inotify).
     if paths.module_disable.exists() {
         if service::status(&paths)
@@ -188,8 +207,16 @@ fn boot_autostart(paths: Paths) {
             .and_then(|status| status["running"].as_bool())
             .unwrap_or(false)
         {
-            let _ = service::stop(&paths);
+            let _ = operation.stop();
         }
+        return;
+    }
+    // A newer explicit service transaction supersedes the startup decision.
+    // Rechecking after the lock avoids replaying boot policy over a manual action.
+    if service::status(&paths)
+        .ok()
+        .is_some_and(|status| status["txid"] != initial_txid)
+    {
         return;
     }
     let Ok(store) = SettingsStore::open(paths.clone()) else {
@@ -204,7 +231,7 @@ fn boot_autostart(paths: Paths) {
             .and_then(|status| status["running"].as_bool())
             .unwrap_or(false)
         {
-            let _ = service::stop(&paths);
+            let _ = operation.stop();
         }
         return;
     }
@@ -220,7 +247,7 @@ fn boot_autostart(paths: Paths) {
     {
         return;
     }
-    if let Err(error) = service::start(&paths) {
+    if let Err(error) = operation.start() {
         eprintln!("boxctl boot autostart failed: {error}");
     } else if control["mode"].as_str() == Some("auto") {
         let _ = service::write_control(&paths, "auto", "running");
@@ -238,25 +265,47 @@ fn module_disable_loop(paths: Paths) {
         if SHUTDOWN.load(Ordering::SeqCst) {
             return;
         }
-        let disabled = paths.module_disable.exists();
-        if disabled && !was_disabled {
-            let running = service::status(&paths)
-                .ok()
-                .and_then(|s| s["running"].as_bool())
-                .unwrap_or(false);
-            if running {
-                let _ = service::stop(&paths);
-                stopped_by_disable = true;
-            }
-            was_disabled = true;
-        } else if !disabled && was_disabled {
-            was_disabled = false;
-            if stopped_by_disable {
-                let _ = service::start(&paths);
-                stopped_by_disable = false;
+        if let Err(error) = module_disable_tick(
+            &paths,
+            paths.module_disable.exists(),
+            &mut was_disabled,
+            &mut stopped_by_disable,
+        ) {
+            if error.code != ErrorCode::Busy {
+                eprintln!("boxctl module disable transition failed: {error}");
             }
         }
     }
+}
+
+fn module_disable_tick(
+    paths: &Paths,
+    disabled: bool,
+    was_disabled: &mut bool,
+    stopped_by_disable: &mut bool,
+) -> Result<()> {
+    if disabled == *was_disabled {
+        return Ok(());
+    }
+    let operation = service::lock_operation(paths)?;
+    let running = service::status(paths)?["running"]
+        .as_bool()
+        .unwrap_or(false);
+    if disabled {
+        if running {
+            operation.stop()?;
+            *stopped_by_disable = true;
+        }
+        *was_disabled = true;
+    } else {
+        if *stopped_by_disable && !running {
+            operation.start()?;
+        }
+        *was_disabled = false;
+        *stopped_by_disable = false;
+    }
+    // Rejected/busy transitions do not advance flags and will retry next tick.
+    Ok(())
 }
 
 fn scheduler_loop(paths: Paths) {
@@ -1049,6 +1098,7 @@ fn dispatch(store: &Arc<Mutex<SettingsStore>>, request: &Request) -> Result<(Val
                 "active_tasks": active_tasks,
                 "revision": revision,
                 "txid": service["txid"],
+                "action": service["action"],
                 "phase": service["phase"],
                 "last_error": service["last_error"],
                 "upgrade": upgrade::status(store.paths())?,
@@ -1149,4 +1199,59 @@ fn send_response(mut stream: &UnixStream, response: &Response) -> Result<()> {
         .write_all(encoded.as_bytes())
         .map_err(BoxError::from)?;
     stream.flush().map_err(BoxError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::module_disable_tick;
+    use crate::error::ErrorCode;
+    use crate::{paths::Paths, service};
+
+    #[test]
+    fn busy_disable_and_enable_transitions_remain_pending() {
+        let root = std::env::temp_dir().join(format!(
+            "boxctl-disable-busy-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let paths = Paths::new(root.clone());
+        service::write_control(&paths, "manual", "stopped").expect("control");
+        let before = std::fs::read(&paths.control_state).expect("control bytes");
+        let operation = service::lock_operation(&paths).expect("hold operation");
+        let mut was_disabled = false;
+        let mut stopped_by_disable = false;
+        assert_eq!(
+            module_disable_tick(&paths, true, &mut was_disabled, &mut stopped_by_disable)
+                .expect_err("busy disable")
+                .code,
+            ErrorCode::Busy
+        );
+        assert!(!was_disabled);
+        assert!(!stopped_by_disable);
+        was_disabled = true;
+        stopped_by_disable = true;
+        assert_eq!(
+            module_disable_tick(&paths, false, &mut was_disabled, &mut stopped_by_disable)
+                .expect_err("busy enable")
+                .code,
+            ErrorCode::Busy
+        );
+        assert!(was_disabled);
+        assert!(stopped_by_disable);
+        assert_eq!(
+            std::fs::read(&paths.control_state).expect("control bytes"),
+            before
+        );
+        drop(operation);
+        was_disabled = false;
+        stopped_by_disable = false;
+        module_disable_tick(&paths, true, &mut was_disabled, &mut stopped_by_disable)
+            .expect("retry disable with stopped core");
+        assert!(was_disabled);
+        assert!(!stopped_by_disable);
+        module_disable_tick(&paths, false, &mut was_disabled, &mut stopped_by_disable)
+            .expect("retry enable without restoration");
+        assert!(!was_disabled);
+        std::fs::remove_dir_all(root).expect("remove root");
+    }
 }
