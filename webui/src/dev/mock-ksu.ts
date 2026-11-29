@@ -1,4 +1,16 @@
-import type { ConfigData, RuleProfileCounts, SettingsData, SubscriptionDetail, TaskInfo } from "../api/types";
+import type {
+  AppListsData,
+  ConfigData,
+  CoreConfigData,
+  CoreChoice,
+  InitializationComponentId,
+  InitializationStatus,
+  NetworkRulesData,
+  RuleProfileCounts,
+  SettingsData,
+  SubscriptionDetail,
+  TaskInfo,
+} from "../api/types";
 
 interface MockRuleProfile {
   id: string;
@@ -19,6 +31,9 @@ interface MockState {
   subscriptions: SubscriptionDetail[];
   config: ConfigData;
   configExists: boolean;
+  coreConfig: CoreConfigData;
+  appLists: AppListsData;
+  networkRules: NetworkRulesData;
   settings: Record<string, string>;
   arrays: Record<string, string[]>;
   tokenSet: boolean;
@@ -201,6 +216,76 @@ const state: MockState = {
       counts: { groups: 8, rule_providers: 12, rules: 18 },
     },
   ],
+  coreConfig: {
+    core: "mihomo",
+    file: "/data/adb/box/mihomo/config.yaml",
+    structured: {
+      mode: "rule",
+      "log-level": "info",
+      "allow-lan": true,
+      "external-controller": "0.0.0.0:9090",
+      "external-ui": "./dashboard",
+      "profile.store-selected": true,
+      "profile.store-fake-ip": true,
+      "unified-delay": false,
+      "tcp-concurrent": true,
+      "find-process-mode": "off",
+    },
+    raw: "mode: rule\nlog-level: info\nallow-lan: true\nexternal-controller: 0.0.0.0:9090\nexternal-ui: ./dashboard\n",
+  },
+  appLists: {
+    package: [
+      { uid: "0", package: "com.android.settings" },
+      { uid: "10", package: "com.example.proxy" },
+    ],
+    gid: ["1000", "3005"],
+    interfaces: { allow: ["wlan+", "ap+"], ignore: ["wlan0"] },
+    files: {
+      package: "/data/adb/box/package.list.cfg",
+      gid: "/data/adb/box/gid.list.cfg",
+      interfaces: "/data/adb/box/ap.list.cfg",
+    },
+  },
+  networkRules: {
+    schema_version: 1,
+    revision: 4,
+    defaults_version: "2026.11",
+    rules: [
+      {
+        id: "lan-bypass",
+        name: "局域网旁路",
+        enabled: true,
+        action: "bypass",
+        scopes: ["local", "forward"],
+        modes: ["tun", "tproxy", "redirect", "mixed", "enhance"],
+        family: "ipv4",
+        protocol: "any",
+        match: {
+          dst_cidrs: ["192.168.0.0/16"],
+          src_cidrs: [],
+          dst_ports: [],
+          src_ports: [],
+          src_ifaces: [],
+          dst_ifaces: [],
+          uids: [],
+          gids: [],
+          dst_types: [],
+        },
+        origin: "user",
+      },
+    ],
+    tombstones: [],
+    system: [
+      {
+        id: "system-core",
+        name: "核心旁路",
+        description: "精确放行核心进程，防止代理环路",
+        scopes: ["local"],
+        readOnly: true,
+      },
+    ],
+    warnings: [],
+  },
   ...buildSettings(),
   logs: [
     "2026-11-23 07:40:12 [Info]: Box 服务已启动",
@@ -336,6 +421,63 @@ function startTask(kind: string, arg?: string): TaskInfo {
     state.logs.push(`2026-11-23 08:20:12 [Info]: ${title}完成`);
   }, kind === "upkernel" ? 5500 : 2600);
   state.logs.push(`2026-11-23 08:20:00 [Info]: ${title} 已启动`);
+  return task;
+}
+
+const initAvailable: Record<InitializationComponentId, boolean> = { core: true, geox: true, yq: false, curl: false };
+let initChoice: CoreChoice = "stable";
+const initLabels: Record<InitializationComponentId, string> = { core: "mihomo 核心", geox: "GeoX 数据", yq: "yq", curl: "curl" };
+const initIds: InitializationComponentId[] = ["core", "geox", "yq", "curl"];
+
+function initializationStatus(): InitializationStatus {
+  return {
+    complete: initIds.every((id) => initAvailable[id]),
+    core_choice: initAvailable.core ? initChoice : "stable",
+    core_present: initAvailable.core,
+    core_options: [
+      {id: "stable", label: "mihomo 稳定版", available: true, reason: null},
+      {id: "alpha", label: "mihomo Alpha", available: true, reason: null},
+      {id: "smart", label: "mihomo Smart", available: true, reason: null},
+    ],
+    components: initIds.map((id) => ({id, label: initLabels[id], available: initAvailable[id], exists: initAvailable[id], state: initAvailable[id] ? "installed" : "missing", version: id === "core" && initAvailable.core ? "Mihomo Meta mock" : null, detail: initAvailable[id] ? null : "模拟环境：组件尚未安装"})),
+    can_start: initAvailable.core && state.configExists,
+    start_check: "prerequisites",
+    start_blockers: initAvailable.core && state.configExists ? [] : ["核心或配置缺少"],
+    active_task: state.tasks.find((task) => task.state === "running") || null,
+    last_task: state.tasks.find((task) => task.kind === "initialize") || null,
+  };
+}
+function startInitialization(core: CoreChoice): TaskInfo {
+  const task: TaskInfo = {
+    id: String(Date.now()) + "-" + Math.floor(Math.random() * 999), kind: "initialize", title: "初始化全部组件", state: "running",
+    pid: 1000, started_at: now(), finished_at: "", exit_code: null, cancelable: true, output_size: 0, phase: "preparing", cancel_requested: false,
+    components: initIds.map((id) => ({id, label: initLabels[id], state: "pending", phase: "preparing", message: null})),
+  };
+  state.tasks.unshift(task);
+  const advance = (index: number) => {
+    if (task.state !== "running") return;
+    if (task.cancel_requested) {
+      for (const item of task.components || []) if (item.state === "running") { item.state = "canceled"; item.phase = "done"; item.message = "用户已取消"; }
+      task.state = "canceled"; task.phase = "done"; task.cancelable = false; task.exit_code = 10; task.finished_at = now(); return;
+    }
+    const item = task.components?.[index];
+    if (!item) { task.state = "success"; task.phase = "done"; task.cancelable = false; task.exit_code = 0; task.finished_at = now(); return; }
+    if (initAvailable[item.id]) { item.state = "skipped"; item.phase = "done"; item.message = "复用已有组件"; window.setTimeout(() => advance(index + 1), 30); return; }
+    item.state = "running"; item.phase = "downloading"; task.phase = "downloading";
+    window.setTimeout(() => {
+      if (task.cancel_requested) { advance(index); return; }
+      item.phase = "installing"; task.phase = "installing"; task.cancelable = false;
+      window.setTimeout(() => {
+        initAvailable[item.id] = true;
+        if (item.id === "core") initChoice = core;
+        item.state = "success"; item.phase = "done"; item.message = "模拟安装完成";
+        task.cancelable = true; task.phase = "preparing";
+        state.logs.push("[mock] " + item.label + "初始化完成"); task.output_size += 100;
+        advance(index + 1);
+      }, 300);
+    }, 1800);
+  };
+  window.setTimeout(() => advance(0), 50);
   return task;
 }
 
@@ -582,6 +724,43 @@ function handle(args: string[]): unknown {
       }
       break;
     }
+    case "core": {
+      if (action === "get") return envelope(state.coreConfig);
+      if (action === "apply") {
+        const path = rest[0];
+        const content = path ? tempFiles.get(path) : undefined;
+        if (!content) return failure("E_IO", "未找到临时核心配置文件");
+        try {
+          const payload = JSON.parse(content) as { structured?: CoreConfigData["structured"]; raw?: string };
+          if (payload.structured) state.coreConfig = { ...state.coreConfig, structured: payload.structured };
+          if (typeof payload.raw === "string") state.coreConfig = { ...state.coreConfig, raw: payload.raw };
+          return envelope({ changed: ["config.yaml"], mode: payload.raw ? "raw" : "structured" });
+        } catch {
+          return failure("E_VALIDATION", "核心配置 JSON 无法解析");
+        }
+      }
+      break;
+    }
+    case "lists": {
+      if (action === "get") return envelope(state.appLists);
+      if (action === "apply") {
+        const path = rest[0];
+        const content = path ? tempFiles.get(path) : undefined;
+        if (!content) return failure("E_IO", "未找到临时清单文件");
+        try {
+          const payload = JSON.parse(content) as AppListsData;
+          state.appLists = { ...state.appLists, ...payload };
+          return envelope({ changed: ["package.list.cfg", "gid.list.cfg", "ap.list.cfg"] });
+        } catch {
+          return failure("E_VALIDATION", "清单 JSON 无法解析");
+        }
+      }
+      break;
+    }
+    case "network-rules": {
+      if (action === "get") return envelope(state.networkRules);
+      break;
+    }
     case "logs": {
       if (action === "clear") {
         state.logs = [];
@@ -593,6 +772,16 @@ function handle(args: string[]): unknown {
     case "reset": {
       state.subscriptions = [];
       return envelope({ cleared: true });
+    }
+    case "init": {
+      if (action === "status") return envelope(initializationStatus());
+      if (action === "start") {
+        if (state.tasks.some((task) => task.state === "running")) return failure("E_BUSY", "已有任务正在运行");
+        const core = rest[0] === "--json" || !rest[0] ? "stable" : rest[0];
+        if (!["stable", "alpha", "smart"].includes(core)) return failure("E_VALIDATION", "未知核心分支");
+        return envelope(startInitialization(core as CoreChoice));
+      }
+      break;
     }
     case "task": {
       if (action === "start") {
@@ -612,6 +801,13 @@ function handle(args: string[]): unknown {
       if (action === "cancel") {
         const task = taskOf(rest[0]);
         if (!task) return failure("E_NOT_FOUND", "任务不存在");
+        if (task.kind === "initialize") {
+          if (task.state !== "running") return failure("E_VALIDATION", "任务已结束");
+          if (task.cancel_requested) return envelope(task);
+          if (!task.cancelable || task.phase === "installing") return failure("E_BUSY", "正在发布正式文件，此阶段不可取消");
+          task.cancel_requested = true; task.phase = "canceling"; task.cancelable = false;
+          return envelope(task);
+        }
         if (!task.cancelable) return failure("E_VALIDATION", "该任务不可取消");
         task.state = "canceled";
         task.finished_at = now();

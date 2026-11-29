@@ -25,6 +25,7 @@ import type {
   NetworkRulesPreview,
   NetworkSystemRule,
 } from "../../api/types";
+import { StickyActionBar } from "../../components/layout/sticky-action-bar";
 import { ActionsMenu } from "../../components/ui/actions-menu";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
@@ -246,7 +247,6 @@ export function NetworkRulesPage() {
   const [previewing, setPreviewing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [resetting, setResetting] = useState(false);
-  const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const data = query.data;
@@ -403,10 +403,10 @@ export function NetworkRulesPage() {
     }
   };
 
-  const reset = async (all: boolean) => {
+  const reset = async () => {
     setResetting(true);
     try {
-      const result = await api.resetNetworkRules(all);
+      const result = await api.resetNetworkRules();
       setRules(result.rules);
       setTombstones(result.tombstones);
       setBaseRevision(result.revision);
@@ -414,13 +414,12 @@ export function NetworkRulesPage() {
       setPreview(null);
       if (typeof window !== "undefined") window.localStorage.removeItem(DRAFT_KEY);
       setDraftConflict(false);
-      toast({ title: all ? "已清空全部规则" : "已恢复默认规则", tone: "success" });
+      toast({ title: "已恢复默认规则", tone: "success" });
       await queryClient.invalidateQueries({ queryKey: queryKeys.networkRules });
     } catch (error) {
-      toast({ title: all ? "清空失败" : "恢复默认失败", description: getErrorMessage(error), tone: "error" });
+      toast({ title: "恢复默认失败", description: getErrorMessage(error), tone: "error" });
     } finally {
       setResetting(false);
-      setConfirmResetAll(false);
     }
   };
 
@@ -432,7 +431,7 @@ export function NetworkRulesPage() {
   const conflict = draftConflict || serverRevision !== data.revision;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 pb-8">
       <PageTitle
         title="网络规则"
         description="本机、转发/TUN、DNS 与过滤规则；系统保护只读"
@@ -495,22 +494,27 @@ export function NetworkRulesPage() {
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2">
+      <StickyActionBar label="网络规则操作栏">
+        <Button
+          variant="secondary"
+          size="md"
+          className="h-10 flex-1 px-3 text-xs sm:flex-none"
+          onClick={() => void reset()}
+          loading={resetting}
+        >
+          <RotateCcw size={15} /> 恢复默认
+        </Button>
         <Button
           variant="primary"
+          size="md"
+          className="h-10 flex-1 px-3 text-xs sm:flex-none"
           onClick={() => void openPreview()}
           loading={previewing}
           disabled={!dirty || conflict}
         >
           预览变更
         </Button>
-        <Button variant="secondary" onClick={() => void reset(false)} loading={resetting}>
-          <RotateCcw size={15} /> 恢复默认
-        </Button>
-        <Button variant="ghost" onClick={() => setConfirmResetAll(true)} disabled={resetting}>
-          清空全部
-        </Button>
-      </div>
+      </StickyActionBar>
 
       {preview ? (
         <Card>
@@ -763,15 +767,6 @@ export function NetworkRulesPage() {
         onConfirm={remove}
       />
 
-      <ConfirmDialog
-        open={confirmResetAll}
-        onOpenChange={setConfirmResetAll}
-        title="清空全部规则"
-        description="这会删除自定义规则和默认规则；只读系统保护仍然生效。之后可以使用“恢复默认”重新播种默认规则。"
-        confirmLabel="清空全部"
-        destructive
-        onConfirm={() => void reset(true)}
-      />
     </div>
   );
 }

@@ -4,6 +4,8 @@ import type {
   AppListsPayload,
   ConfigData,
   CoreConfigData,
+  CoreChoice,
+  InitializationStatus,
   MihomoStructuredConfig,
   LogsData,
   NetworkRulesApplyResult,
@@ -26,7 +28,7 @@ import type {
   TaskLogsData,
 } from "./types";
 
-export const TOOL = "/data/adb/box/bin/boxctl";
+const TOOL = "/data/adb/box/bin/boxctl";
 
 let tempCounter = 0;
 
@@ -189,7 +191,7 @@ export function parseEnvelope<T>(stdout: string, errno: number, stderr: string):
   throw new ApiError(payload?.code || "E_UNKNOWN", payload?.message || "操作失败", payload?.detail || "");
 }
 
-export async function runJson<T>(args: string[], timeoutMs = 0): Promise<T> {
+async function runJson<T>(args: string[], timeoutMs = 0): Promise<T> {
   const command = `${TOOL} ${args.map(shellQuote).join(" ")}`;
   const result = await execCommand(command, timeoutMs);
   return parseEnvelope<T>(result.stdout, result.errno, result.stderr);
@@ -205,7 +207,7 @@ function toBase64(text: string): string {
   return btoa(binary);
 }
 
-export async function runJsonWithFile<T>(args: string[], payload: unknown): Promise<T> {
+async function runJsonWithFile<T>(args: string[], payload: unknown): Promise<T> {
   const path = `/data/local/tmp/box-ui-${Date.now()}-${tempCounter++}.json`;
   const encoded = toBase64(JSON.stringify(payload));
   await execCommand(`printf '%s' '${encoded}' | base64 -d > ${shellQuote(path)}`);
@@ -221,6 +223,9 @@ export async function runJsonWithFile<T>(args: string[], payload: unknown): Prom
 }
 
 export const api = {
+  initStatus: () => runJson<InitializationStatus>(["init", "status", "--json"], 15_000),
+  initStart: (core: CoreChoice = "stable") => runJson<TaskInfo>(["init", "start", core, "--json"], 15_000),
+
   status: () => runJson<StatusData>(["status", "--json"], 15_000),
 
   service: (action: ServiceAction) => runJson<{ action: string; output: string }>(["service", action, "--json"]),
@@ -329,8 +334,8 @@ export const api = {
   applyNetworkRules: (payload: { base_revision: number; rules: NetworkRule[]; tombstones: string[] }) =>
     runJsonWithFile<NetworkRulesApplyResult>(["network-rules", "apply"], payload),
 
-  resetNetworkRules: (all = false) =>
-    runJson<NetworkRulesApplyResult>(["network-rules", "reset", ...(all ? ["all"] : []), "--json"]),
+  resetNetworkRules: () =>
+    runJson<NetworkRulesApplyResult>(["network-rules", "reset", "--json"]),
 
   coreConfig: () => runJson<CoreConfigData>(["core", "get", "--json"]),
 
@@ -356,7 +361,7 @@ interface KsuPackageHost {
   getPackagesInfo?: PackageBridgeMethod;
 }
 
-export type PackageBridgeKind = "pm" | "legacy";
+type PackageBridgeKind = "pm" | "legacy";
 
 export interface ResolvedPackageBridge {
   kind: PackageBridgeKind;
@@ -364,12 +369,12 @@ export interface ResolvedPackageBridge {
   getPackagesInfo: PackageBridgeMethod;
 }
 
-export type PackageBridgeErrorCode =
+type PackageBridgeErrorCode =
   | "PACKAGE_BRIDGE_UNAVAILABLE"
   | "PACKAGE_BRIDGE_ERROR"
   | "PACKAGE_BRIDGE_BAD_RESPONSE";
 
-export class PackageBridgeError extends Error {
+class PackageBridgeError extends Error {
   readonly code: PackageBridgeErrorCode;
 
   constructor(code: PackageBridgeErrorCode, message: string) {

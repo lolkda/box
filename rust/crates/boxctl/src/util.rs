@@ -1,5 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,49 @@ pub fn ensure_dir(path: &Path, private: bool) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Cross-process lock; the file descriptor owns the lock until this guard drops.
+pub struct FileLockGuard(File);
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns a live file descriptor.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub fn lock_exclusive(path: &Path, wait: bool) -> Result<FileLockGuard> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| BoxError::internal("lock has no parent"))?;
+    ensure_dir(parent, true)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    loop {
+        // SAFETY: flock only operates on the descriptor owned by this function.
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(FileLockGuard(file));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(BoxError::new(
+                ErrorCode::Busy,
+                "operation is in a protected phase",
+            ));
+        }
+        return Err(BoxError::from(error));
+    }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {

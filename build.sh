@@ -61,7 +61,17 @@ DASHBOARD_STAGE="${WORK_DIR}/box/mihomo/dashboard"
 mkdir -p "${DASHBOARD_STAGE}"
 cp -a "${DASHBOARD_SOURCE}/." "${DASHBOARD_STAGE}/"
 
-ZIP_NAME="box-${VERSION}.zip"
+ZIP_NAME="${BOX_ARCHIVE_NAME:-box-${VERSION}.zip}"
+case "${ZIP_NAME}" in
+  ''|.*|*[!A-Za-z0-9._-]*)
+    echo "构建失败：BOX_ARCHIVE_NAME 必须是安全的 ZIP 文件名，不能包含目录" >&2
+    exit 1
+    ;;
+esac
+case "${ZIP_NAME}" in
+  *.zip) ;;
+  *) echo "构建失败：BOX_ARCHIVE_NAME 必须以 .zip 结尾" >&2; exit 1 ;;
+esac
 if [ ! -x "${ROOT_DIR}/box/bin/boxctl" ]; then
   if [ -x "${ROOT_DIR}/rust/package.sh" ]; then
     "${ROOT_DIR}/rust/package.sh"

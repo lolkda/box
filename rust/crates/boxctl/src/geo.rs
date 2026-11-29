@@ -5,8 +5,10 @@ use crate::error::{BoxError, Result};
 use crate::paths::Paths;
 use crate::util;
 
-const GEOIP_URL: &str = "https://github.com/MetaCubeX/meta-rules-dat/raw/release/country-lite.mmdb";
-const GEOSITE_URL: &str = "https://github.com/MetaCubeX/meta-rules-dat/raw/release/geosite.dat";
+pub(crate) const GEOIP_URL: &str =
+    "https://github.com/MetaCubeX/meta-rules-dat/raw/release/country-lite.mmdb";
+pub(crate) const GEOSITE_URL: &str =
+    "https://github.com/MetaCubeX/meta-rules-dat/raw/release/geosite.dat";
 
 pub fn update(paths: &Paths, policy: &Policy) -> Result<Value> {
     util::ensure_dir(

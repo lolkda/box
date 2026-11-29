@@ -17,10 +17,12 @@ Implemented:
 - `rule_profile.list/get/add/edit/remove/deactivate/url/set/clear/update/apply/use` local management, plus `rule_profile.fetch` via HTTPS.
 - WebUI API client targets `/data/adb/box/bin/boxctl`; settings apply payload and rule-profile reload paths adapted.
 - `box_service.sh` prefers the `boxctl` daemon with `BOXCTL_BOOT_AUTOSTART=1` and fails closed when the binary is absent; the legacy shell fallback has been sealed.
-- `rust/package.sh` stages the aarch64 `boxctl` into `box/bin/boxctl`; `build.sh` excludes Rust source from the module zip. A fixture-dashboard ZIP build was verified to contain the binary, updated WebUI artifacts and omit `rust/`.
+- `rust/package.sh` stages the aarch64 `boxctl` into `box/bin/boxctl`; `build.sh` excludes Rust and WebUI source from the module ZIP. The final module build was checked for the Android binary, production WebUI, and bundled zashboard.
 - `sub.update` for YAML-proxy, URI-list, base64 URI and aggregate proxy-provider subscriptions.
-- `download` module: HTTPS-only, GitHub mirror rewrite, token host allowlist/cross-host stripping, size cap, SHA-256, atomic write, platform verifier.
-- `task.start` for `sub-update`, plus `task.list/status/logs/cancel`; other task kinds are not yet implemented.
+- `download` module: HTTPS component initialization, existing HTTP subscription compatibility, GitHub mirror rewrite, token host allowlist/cross-host stripping, bounded content/expansion, cooperative cancellation, SHA-256 reporting, atomic staging writes and platform checks. A calculated digest is not an authenticated upstream signature.
+- `task.start` for sub-update, geox, upyq, upcurl, upkernel, upcnip, xui/upxui and initialize; `task.list/status/logs/cancel` expose task results. Initialization cancellation is cooperative and protected by a phase lock; legacy core-update tasks remain noncancelable throughout.
+- `init.status/start`: fixed core + GeoX + yq + curl pipeline, conservative existing-component reuse, per-task persistent results, no-clobber publication, execution serialization, boot/PID identity checks and manual retry after partial failure or interruption.
+- `BOXCTL_INSTALLING=1` daemon mode permits local installer operations but disables runtime/background workers and rejects download/service mutations. `internal install-preflight` works locally, checks execution ownership and old/orphaned runners before data migration.
 - `service.start/stop/restart` core process lifecycle, persistent transaction journal, candidate config staging, startup recovery, port/TUN health checks, finite supervisor backoff and external-controller `service.reload`; device network-rule validation and crash-point injection are pending.
 - `network` capabilities, rule-plan generation for tun/tproxy/redirect/mixed/enhance, and a rollback-capable executor wired into `service.start/stop`; actual device rule execution and cleanup validation are pending.
 - `upgrade.status/confirm`: root-only confirmation state, idempotent confirm, core start gate.
@@ -34,16 +36,13 @@ Implemented:
 - Atomic `settings.json`/`githubtoken` writes with rollback of settings when token commit fails.
 - `githubtoken` is set-only in `settings.get`; no preview is returned.
 - Persistent revision at `state/revision`; data-plane mutations bump it.
-- Host unit and socket/CLI integration tests: 106 unit + 27 integration = 133.
+- Host unit and socket/CLI tests cover initialization contracts, existing Alpha preservation, cooperative cancel/commit races, PID reuse, passive installer operation and local preflight. See the [initialization specification](<../docs/specs/webui-initialization.md>) for actual command results and unverified device acceptance.
 
 Not implemented yet:
 
-- non-sub-update task kinds;
-- installer/upgrade application, platform uninstall/force hooks;
+- full Android installer/upgrade and platform-hook acceptance on a real device;
 - actual iptables/ipset/TUN execution;
-- Wi-Fi auto-start/retry, geox execution and scheduler stop-priority;
-- Device installation/deployment and a full installer flow;
-- device deployment.
+- Wi-Fi auto-start/retry, geox execution and scheduler stop-priority.
 
 ## Build and test
 
@@ -65,6 +64,22 @@ file target/aarch64-linux-android/release/boxctl
 The binary is built for `aarch64-linux-android24` with the NDK referenced by
 `ANDROID_NDK_HOME` or the default NDK path used by this environment. It is not deployed to a
 device by this script.
+
+## Component initialization
+
+```sh
+boxctl init status --json
+boxctl init start stable --json # alpha / smart are mutually exclusive alternatives
+boxctl task list --json
+boxctl task logs <id> --json
+boxctl task cancel <id> --json
+```
+
+One initialize runner prepares components in private task staging roots and publishes only missing, verified files. Existing unverified files are reported rather than overwritten. GeoX is checked per file so a valid existing file is retained when the other is missing. Closing the WebUI does not stop the runner; reboot recovery reports interruption and never initiates network retry automatically.
+
+`can_start` is a read-only check of locally inspectable prerequisites, not a full core configuration/network health certificate. Initializing does not start/restart the real proxy or change actual settings. Downloaded binaries require ELF/architecture/version checks; current Geo checks verify bounded binary-format features, not every database entry.
+
+Cancellation may return a still-running task with `cancel_requested=true`; it only becomes canceled after the worker stops. The same phase lock protects cancellation and formal publication. The pipeline preserves completed items, continues independent items after an ordinary failure, and stops subsequent items after accepted cancellation.
 
 ## Manual smoke test
 

@@ -2,13 +2,13 @@ export type ApiEnvelope<T> =
   | { ok: true; data: T; meta?: { version?: number } }
   | { ok: false; error: ApiErrorPayload; meta?: { version?: number } };
 
-export interface ApiErrorPayload {
+interface ApiErrorPayload {
   code: string;
   message: string;
   detail?: string;
 }
 
-export interface ControlState {
+interface ControlState {
   mode: "manual" | "auto" | string;
   desired: "running" | "stopped" | string;
 }
@@ -70,7 +70,7 @@ export interface ConfigData {
   rules: string[];
 }
 
-export interface SettingsSensitive {
+interface SettingsSensitive {
   githubtoken: {
     set: boolean;
   };
@@ -133,6 +133,37 @@ export interface RuleProfileApplied {
   counts: RuleProfileCounts;
 }
 
+export type CoreChoice = "stable" | "alpha" | "smart";
+export type InitializationComponentId = "core" | "geox" | "yq" | "curl";
+export interface InitializationComponent {
+  id: InitializationComponentId;
+  label: string;
+  available: boolean;
+  exists: boolean;
+  state: "installed" | "missing" | "unverified";
+  version: string | null;
+  detail: string | null;
+}
+export interface InitializationTaskComponent {
+  id: InitializationComponentId;
+  label: string;
+  state: "pending" | "running" | "success" | "skipped" | "failed" | "canceled" | "interrupted";
+  phase: string;
+  message: string | null;
+}
+export interface InitializationStatus {
+  complete: boolean;
+  core_choice: CoreChoice | null;
+  core_present: boolean;
+  core_options: { id: CoreChoice; label: string; available: boolean; reason: string | null }[];
+  components: InitializationComponent[];
+  can_start: boolean;
+  start_check: "prerequisites";
+  start_blockers: string[];
+  active_task: TaskInfo | null;
+  last_task: TaskInfo | null;
+}
+
 export type TaskState = "running" | "success" | "failed" | "canceled" | "interrupted" | "unknown";
 
 export interface TaskInfo {
@@ -146,6 +177,9 @@ export interface TaskInfo {
   exit_code: number | null;
   cancelable: boolean;
   output_size: number;
+  phase?: string;
+  cancel_requested?: boolean;
+  components?: InitializationTaskComponent[];
 }
 
 export interface TaskLogsData {
@@ -156,7 +190,7 @@ export interface TaskLogsData {
 
 export type ServiceAction = "start" | "stop" | "restart" | "reload";
 
-export type TaskKind = "sub-update" | "upkernel" | "upcnip" | "geox" | "xui";
+export type TaskKind = "initialize" | "sub-update" | "upkernel" | "upcnip" | "geox" | "xui";
 
 export interface PackageInfo {
   packageName: string;
@@ -264,7 +298,7 @@ export interface NetworkRulesData {
   warnings: string[];
 }
 
-export interface NetworkRuleDiff {
+interface NetworkRuleDiff {
   added: number;
   updated: number;
   removed: number;

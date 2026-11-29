@@ -1,5 +1,6 @@
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -22,6 +23,7 @@ pub struct Policy {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub allow_http: bool,
+    pub cancel_file: Option<PathBuf>,
 }
 
 impl Default for Policy {
@@ -34,6 +36,7 @@ impl Default for Policy {
             timeout: Duration::from_secs(30),
             max_bytes: DEFAULT_MAX_BYTES,
             allow_http: false,
+            cancel_file: None,
         }
     }
 }
@@ -74,6 +77,7 @@ pub fn policy_from_settings(store: &SettingsStore) -> Result<Policy> {
         timeout: Duration::from_secs(30),
         max_bytes: DEFAULT_MAX_BYTES,
         allow_http: true,
+        cancel_file: None,
     })
 }
 
@@ -106,13 +110,85 @@ pub fn system_root_certs() -> Option<Vec<ureq::tls::Certificate<'static>>> {
     (!certs.is_empty()).then_some(certs)
 }
 
+pub fn check_cancel(policy: &Policy) -> Result<()> {
+    if policy
+        .cancel_file
+        .as_ref()
+        .is_some_and(|path| path.exists())
+    {
+        return Err(BoxError::new(ErrorCode::Canceled, "初始化已取消"));
+    }
+    Ok(())
+}
+
+pub fn copy_bounded(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+    policy: &Policy,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        check_cancel(policy)?;
+        let count = reader.read(&mut buffer).map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::TimedOut {
+                ErrorCode::Timeout
+            } else {
+                ErrorCode::Download
+            };
+            BoxError::new(code, format!("content read failed: {error}"))
+        })?;
+        check_cancel(policy)?;
+        if count == 0 {
+            return Ok(total);
+        }
+        total = total
+            .checked_add(count as u64)
+            .filter(|value| *value <= limit)
+            .ok_or_else(|| {
+                BoxError::new(
+                    ErrorCode::Content,
+                    "content is larger than the configured limit",
+                )
+            })?;
+        writer.write_all(&buffer[..count])?;
+    }
+}
+
+pub struct BoundedWriter<'a, W> {
+    pub inner: W,
+    pub policy: &'a Policy,
+    pub remaining: u64,
+}
+impl<W: Write> Write for BoundedWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // Interrupted is retried indefinitely by Write::write_all. Cancellation is
+        // terminal, so return Other and let the decoder unwind to check_cancel.
+        check_cancel(self.policy).map_err(std::io::Error::other)?;
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(
+                "decompressed content exceeds the configured limit",
+            ));
+        }
+        let count = self.inner.write(bytes)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub fn download_to_file(
     path: &Path,
     url: &str,
     policy: &Policy,
     expected_sha256: Option<&str>,
 ) -> Result<Report> {
+    check_cancel(policy)?;
     let fetched = fetch_body_with_egress(url, policy, expected_sha256)?;
+    check_cancel(policy)?;
     util::atomic_write(path, &fetched.bytes, 0o600)?;
     Ok(fetched.report)
 }
@@ -141,6 +217,7 @@ fn fetch_body_with_egress(
             return Ok(fetched);
         }
     }
+    check_cancel(policy)?;
     fetch_body(url, policy, expected_sha256, false)
 }
 
@@ -179,7 +256,8 @@ impl ureq::unversioned::resolver::Resolver for DirectDnsResolver {
         uri: &ureq::http::Uri,
         config: &ureq::config::Config,
         timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> std::result::Result<ureq::unversioned::resolver::ArrayVec<SocketAddr, 16>, ureq::Error> {
+    ) -> std::result::Result<ureq::unversioned::resolver::ArrayVec<SocketAddr, 16>, ureq::Error>
+    {
         let host = uri.host().unwrap_or_default();
         let port = uri.port_u16().unwrap_or_else(|| {
             if uri.scheme_str() == Some("http") {
@@ -188,7 +266,10 @@ impl ureq::unversioned::resolver::Resolver for DirectDnsResolver {
                 443
             }
         });
-        if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+        if let Ok(ip) = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
+        {
             let mut addrs = ureq::unversioned::resolver::ArrayVec::from_fn(|_| {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
             });
@@ -319,6 +400,7 @@ fn fetch_body(
     };
 
     for _ in 0..=MAX_REDIRECTS {
+        check_cancel(policy)?;
         let host = host_of(&current)?;
         let send_token = !mirrored
             && policy
@@ -371,12 +453,13 @@ fn fetch_body(
             }
         }
         let mut body = response;
-        let bytes = body
-            .body_mut()
-            .with_config()
-            .limit(policy.max_bytes as u64)
-            .read_to_vec()
-            .map_err(map_error)?;
+        let mut bytes = Vec::new();
+        copy_bounded(
+            &mut body.body_mut().as_reader(),
+            &mut bytes,
+            policy.max_bytes as u64,
+            policy,
+        )?;
         if bytes.is_empty() {
             return Err(BoxError::new(ErrorCode::Content, "download body is empty"));
         }
@@ -504,6 +587,82 @@ fn map_error(error: ureq::Error) -> BoxError {
 #[cfg(test)]
 mod tests {
     use super::{effective_url, token_allowed_host, validate_https, Policy};
+
+    #[test]
+    fn bounded_decoder_cancellation_is_terminal_not_retried_interruption() {
+        use std::io::Write;
+        let marker = std::env::temp_dir().join(format!(
+            "box-cancel-decoder-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        std::fs::write(&marker, b"cancel").expect("marker");
+        let policy = Policy {
+            cancel_file: Some(marker.clone()),
+            ..Policy::default()
+        };
+        let mut writer = super::BoundedWriter {
+            inner: Vec::new(),
+            policy: &policy,
+            remaining: 10,
+        };
+        let error = writer.write(b"data").expect_err("canceled writer");
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted,
+            "write_all would retry forever"
+        );
+        assert!(writer.write_all(b"data").is_err());
+        assert!(writer.inner.is_empty());
+        std::fs::remove_file(marker).expect("cleanup marker");
+    }
+
+    #[test]
+    fn bounded_copy_and_decoder_enforce_limits_before_excess_writes() {
+        use std::io::Write;
+        let policy = Policy::default();
+        let mut target = Vec::new();
+        let error = super::copy_bounded(&mut b"oversized".as_slice(), &mut target, 3, &policy)
+            .expect_err("bounded read");
+        assert_eq!(error.code, crate::error::ErrorCode::Content);
+        assert!(target.is_empty());
+        let mut writer = super::BoundedWriter {
+            inner: Vec::new(),
+            policy: &policy,
+            remaining: 3,
+        };
+        writer.write_all(b"abc").expect("at limit");
+        assert!(writer.write_all(b"d").is_err());
+        assert_eq!(writer.inner, b"abc");
+    }
+
+    #[test]
+    fn cancellation_after_read_does_not_write_the_inflight_chunk() {
+        struct CancelOnRead(std::path::PathBuf);
+        impl std::io::Read for CancelOnRead {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                std::fs::write(&self.0, b"cancel")?;
+                output[0] = b'x';
+                Ok(1)
+            }
+        }
+        let marker = std::env::temp_dir().join(format!(
+            "box-cancel-copy-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let policy = Policy {
+            cancel_file: Some(marker.clone()),
+            ..Policy::default()
+        };
+        let mut reader = CancelOnRead(marker.clone());
+        let mut target = Vec::new();
+        let error =
+            super::copy_bounded(&mut reader, &mut target, 10, &policy).expect_err("canceled chunk");
+        assert_eq!(error.code, crate::error::ErrorCode::Canceled);
+        assert!(target.is_empty());
+        std::fs::remove_file(marker).expect("cleanup marker");
+    }
 
     #[test]
     fn rejects_plain_http() {

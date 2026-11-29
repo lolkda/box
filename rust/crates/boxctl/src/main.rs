@@ -7,6 +7,7 @@ mod download;
 mod error;
 mod events;
 mod geo;
+mod initialization;
 mod install;
 mod lists;
 mod logs;

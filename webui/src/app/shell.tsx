@@ -20,6 +20,7 @@ const pageMeta: Record<string, { title: string; back?: string }> = {
   "/providers": { title: "规则集", back: "/more" },
   "/logs": { title: "日志", back: "/more" },
   "/tasks": { title: "任务", back: "/more" },
+  "/initialize": { title: "组件初始化", back: "/more" },
   "/danger": { title: "危险操作", back: "/more" },
   "/core-config": { title: "核心配置", back: "/more" },
   "/apps-network": { title: "应用与网络", back: "/more" },

@@ -52,6 +52,7 @@ pub fn run(raw: Vec<String>) -> i32 {
         "sub" => run_sub(&args),
         "rule-profile" => run_rule_profile(&args),
         "network-rules" => run_network_rules(&args),
+        "init" => run_init(&args),
         "task" => run_task(&args),
         "task-run" => run_task_runner(&args),
         "service" => run_service(&args),
@@ -69,7 +70,7 @@ pub fn run(raw: Vec<String>) -> i32 {
         "version" => run_version(&args),
         "" => {
             let error = BoxError::usage(
-                "usage: boxctl [--json] [--socket PATH] <settings|config|core|lists|sub|rule-profile|network-rules|task|logs|reset|status|doctor|version|daemon>",
+                "usage: boxctl [--json] [--socket PATH] <settings|config|core|lists|sub|rule-profile|network-rules|init|task|logs|reset|status|doctor|version|daemon>",
             );
             print_error(&error, args.json)
         }
@@ -746,6 +747,20 @@ fn run_internal(args: &Args) -> i32 {
             args.json,
         );
     }
+    if action == "install-preflight" {
+        // SAFETY: geteuid does not dereference memory or change privileges.
+        if unsafe { libc::geteuid() } != 0 {
+            return print_error(
+                &BoxError::permission("installer preflight requires root"),
+                args.json,
+            );
+        }
+        let paths = Paths::resolve(args.root.clone());
+        return match crate::initialization::install_preflight(&paths) {
+            Ok(data) => finish(Response::success(data, "local", 0, None), args.json),
+            Err(error) => print_error(&error, args.json),
+        };
+    }
     let method = match action {
         "upgrade-prepare" => "internal.upgrade_prepare",
         "event-reset" => "internal.event_reset",
@@ -882,6 +897,33 @@ fn run_bond(args: &Args, profile: u8) -> i32 {
                 Err(err) => print_error(&err, args.json),
             }
         }
+        Err(error) => print_error(&error, args.json),
+    }
+}
+
+fn run_init(args: &Args) -> i32 {
+    let (method, params) = match args.positional.get(1).map(String::as_str) {
+        Some("status") if args.positional.len() == 2 => ("init.status", json!({})),
+        Some("start") if (2..=3).contains(&args.positional.len()) => {
+            let core = args
+                .positional
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("stable");
+            if let Err(error) = crate::initialization::CoreChoice::parse(core) {
+                return print_error(&error, args.json);
+            }
+            ("init.start", json!({"core": core, "wait": args.wait}))
+        }
+        _ => {
+            return print_error(
+                &BoxError::usage("usage: boxctl init status | init start [stable|alpha|smart]"),
+                args.json,
+            )
+        }
+    };
+    match send_request(&socket_path(args), method, params, args.timeout) {
+        Ok(response) => finish(response, args.json),
         Err(error) => print_error(&error, args.json),
     }
 }

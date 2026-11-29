@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiError, execCommand, listInstalledPackages, parseEnvelope, resolvePackageBridge, shellQuote } from "./client";
+import { api, ApiError, execCommand, listInstalledPackages, parseEnvelope, resolvePackageBridge, shellQuote } from "./client";
 import { clearKsuSpawnMock, installKsuSpawnMock } from "../test/ksu-spawn-mock";
 
 describe("parseEnvelope", () => {
@@ -37,7 +37,7 @@ describe("shellQuote", () => {
   });
 });
 
-describe("execCommand", () => {
+describe("execCommand and initialization API", () => {
   afterEach(() => {
     clearKsuSpawnMock();
   });
@@ -52,12 +52,36 @@ describe("execCommand", () => {
     });
   });
 
+  it("calls the initialization status and start commands without browser-side task chaining", async () => {
+    const commands: string[] = [];
+    installKsuSpawnMock((command) => {
+      commands.push(command);
+      return { stdout: JSON.stringify({ ok: true, data: { id: "123-1", kind: "initialize", state: "running" }, meta: { version: 2 } }) };
+    });
+    await expect(api.initStatus()).resolves.toMatchObject({ id: "123-1" });
+    await expect(api.initStart("alpha")).resolves.toMatchObject({ kind: "initialize" });
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).toContain("'init' 'status' '--json'");
+    expect(commands[1]).toContain("'init' 'start' 'alpha' '--json'");
+  });
+
+  it("defaults initialization API to the stable core", async () => {
+    const commands: string[] = [];
+    installKsuSpawnMock((command) => {
+      commands.push(command);
+      return { stdout: JSON.stringify({ ok: true, data: { id: "123-2" }, meta: { version: 2 } }) };
+    });
+    await api.initStart();
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain("'init' 'start' 'stable' '--json'");
+  });
+
   it("rejects when the KernelSU spawn bridge is unavailable", async () => {
     (window as Window & { ksu?: unknown }).ksu = { exec() {} };
-
     await expect(execCommand("true")).rejects.toMatchObject({ code: "E_UNSUPPORTED" });
   });
 });
+
 
 
 describe("package bridge", () => {

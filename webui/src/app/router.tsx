@@ -13,6 +13,7 @@ const MorePage = lazy(() => import("../features/more/more-page").then((module) =
 const SettingsPage = lazy(() => import("../features/settings/settings-page").then((module) => ({ default: module.SettingsPage })));
 const ProvidersPage = lazy(() => import("../features/providers/providers-page").then((module) => ({ default: module.ProvidersPage })));
 const LogsPage = lazy(() => import("../features/logs/logs-page").then((module) => ({ default: module.LogsPage })));
+const InitializePage = lazy(() => import("../features/initialize/initialize-page").then((module) => ({ default: module.InitializePage })));
 const TasksPage = lazy(() => import("../features/tasks/tasks-page").then((module) => ({ default: module.TasksPage })));
 const DangerPage = lazy(() => import("../features/danger/danger-page").then((module) => ({ default: module.DangerPage })));
 const CoreConfigPage = lazy(() => import("../features/core-config/core-config-page").then((module) => ({ default: module.CoreConfigPage })));
@@ -44,6 +45,7 @@ export const router = createHashRouter([
       { path: "settings", element: withSuspense(<SettingsPage />) },
       { path: "providers", element: withSuspense(<ProvidersPage />) },
       { path: "logs", element: withSuspense(<LogsPage />) },
+      { path: "initialize", element: withSuspense(<InitializePage />) },
       { path: "tasks", element: withSuspense(<TasksPage />) },
       { path: "danger", element: withSuspense(<DangerPage />) },
       { path: "core-config", element: withSuspense(<CoreConfigPage />) },
