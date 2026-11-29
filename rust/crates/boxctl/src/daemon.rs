@@ -1011,8 +1011,14 @@ fn dispatch(store: &Arc<Mutex<SettingsStore>>, request: &Request) -> Result<(Val
                 }
             };
             let capabilities = network::cached_capabilities(store.paths());
-            let network_plan =
-                capabilities.and_then(|_| service::load_network_plan(store.paths()).ok().flatten());
+            // Status is polled frequently and may run while firewall restore is
+            // active. Reuse warmed capabilities instead of probing iptables
+            // again, which can block behind the xtables lock on Android.
+            let network_plan = capabilities.and_then(|capabilities| {
+                service::load_network_plan_with_capabilities(store.paths(), capabilities)
+                    .ok()
+                    .flatten()
+            });
             let schedule = settings.as_ref().ok().and_then(|settings| {
                 schedule::status(
                     store.paths(),

@@ -576,11 +576,22 @@ pub fn load_network_plan(paths: &Paths) -> Result<Option<network::Plan>> {
     if !paths.settings.is_file() {
         return Ok(None);
     }
+    let capabilities = network::detect(paths);
+    load_network_plan_with_capabilities(paths, capabilities)
+}
+
+pub fn load_network_plan_with_capabilities(
+    paths: &Paths,
+    capabilities: network::Capabilities,
+) -> Result<Option<network::Plan>> {
+    if !paths.settings.is_file() {
+        return Ok(None);
+    }
     let store = SettingsStore::open(paths.clone())?;
     let mut settings = Value::Object(store.load()?);
     enrich_network_settings(paths, &mut settings);
     let rules = network_rules::load_for_plan(paths)?;
-    build_network_plan(paths, &settings, &rules)
+    build_network_plan_with_capabilities(paths, &settings, &rules, capabilities)
 }
 
 pub fn enrich_network_settings(paths: &Paths, settings: &mut Value) {
@@ -614,7 +625,15 @@ fn build_network_plan(
     settings: &Value,
     rules: &network_rules::Document,
 ) -> Result<Option<network::Plan>> {
-    let capabilities = network::detect(paths);
+    build_network_plan_with_capabilities(paths, settings, rules, network::detect(paths))
+}
+
+fn build_network_plan_with_capabilities(
+    paths: &Paths,
+    settings: &Value,
+    rules: &network_rules::Document,
+    capabilities: network::Capabilities,
+) -> Result<Option<network::Plan>> {
     Ok(Some(network::plan_with_dns_and_rules(
         settings,
         capabilities,
