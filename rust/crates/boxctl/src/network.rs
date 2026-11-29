@@ -177,28 +177,57 @@ fn is_builtin_chain(table: &str, chain: &str) -> bool {
 
 pub trait Runner {
     fn run(&mut self, command: &str, args: &[String]) -> Result<()>;
+
+    /// Runners without a query channel can retain the conservative cleanup path.
+    fn capture(&mut self, _command: &str, _args: &[String]) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&mut self, command: &str, args: &[String]) -> Result<()> {
-        let output = std::process::Command::new(command)
-            .args(args)
-            .output()
-            .map_err(|error| BoxError::from(error).with_detail(format!("cannot run {command}")))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(
-            BoxError::new(ErrorCode::Command, "network rule command failed").with_detail(format!(
-                "{command} {}: {}",
-                args.join(" "),
-                stderr.trim()
-            )),
-        )
+        run_network_command(command, args).map(|_| ())
     }
+
+    fn capture(&mut self, command: &str, args: &[String]) -> Result<Option<String>> {
+        run_network_command(command, args)
+            .map(|output| Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+    }
+}
+
+fn run_network_command(command: &str, args: &[String]) -> Result<std::process::Output> {
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new(command)
+        .args(args)
+        .output()
+        .map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::NotFound {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::Io
+            };
+            BoxError::new(code, error.to_string()).with_detail(format!("cannot run {command}"))
+        })?;
+    if started.elapsed() >= std::time::Duration::from_secs(1) {
+        // Do not log rule arguments: they can contain user-defined policy data.
+        eprintln!(
+            "boxctl slow network command: {command} took {}ms",
+            started.elapsed().as_millis()
+        );
+    }
+    if output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(
+        BoxError::new(ErrorCode::Command, "network rule command failed").with_detail(format!(
+            "{command} {}: {}",
+            args.join(" "),
+            stderr.trim()
+        )),
+    )
 }
 
 pub fn apply(plan: &Plan, runner: &mut dyn Runner) -> Result<()> {
@@ -251,11 +280,16 @@ pub fn cleanup_all(
     runner: &mut dyn Runner,
 ) -> Result<bool> {
     let mut rules = Vec::new();
+    let mut seen = BTreeSet::new();
     for mode in ["tun", "tproxy", "redirect", "mixed", "enhance"] {
         let mut values = settings.clone();
         values["network_mode"] = Value::String(mode.to_string());
         if let Ok(plan) = plan_with_dns_and_rules(&values, caps, dns_port, rules_doc) {
-            rules.extend(plan.rules);
+            for rule in plan.rules {
+                if seen.insert((rule.family, rule.table, rule.chain, rule.args.clone())) {
+                    rules.push(rule);
+                }
+            }
         }
     }
     if rules.is_empty() {
@@ -265,7 +299,7 @@ pub fn cleanup_all(
     Ok(true)
 }
 
-pub fn cleanup_stale(runner: &mut dyn Runner) -> bool {
+pub fn cleanup_stale(runner: &mut dyn Runner) -> Result<bool> {
     let mut touched = false;
     let chains = [
         "BOX_TPROXY",
@@ -303,126 +337,191 @@ pub fn cleanup_stale(runner: &mut dyn Runner) -> bool {
             ("filter", &["INPUT", "FORWARD", "OUTPUT"]),
         ];
         for (table, parents) in table_parents {
-            // Remove all parent jumps BEFORE flushing/deleting chains so chains like
-            // BOX_QUIC_BLOCK (referenced by both OUTPUT and FORWARD) always delete cleanly.
+            let query = ["-w", "10", "-t", table, "-S"].map(str::to_string);
+            match runner.capture(family, &query) {
+                Ok(Some(snapshot)) => {
+                    touched |= cleanup_chain_snapshot(family, table, &snapshot, &chains, runner)?;
+                    continue;
+                }
+                Err(error) if firewall_snapshot_unavailable(family, &error) => continue,
+                Err(error) => return Err(error),
+                Ok(None) => {} // Minimal/instrumented runners may not support queries.
+            }
+            let prefix = ["-w", "10", "-t", table].map(str::to_string);
             for chain in chains {
                 for parent in *parents {
+                    let args: Vec<_> = prefix
+                        .iter()
+                        .cloned()
+                        .chain(["-D", parent, "-j", chain].map(str::to_string))
+                        .collect();
                     for _ in 0..4 {
-                        if runner
-                            .run(
-                                family,
-                                &[
-                                    "-w".to_string(),
-                                    "10".to_string(),
-                                    "-t".to_string(),
-                                    (*table).to_string(),
-                                    "-D".to_string(),
-                                    (*parent).to_string(),
-                                    "-j".to_string(),
-                                    chain.to_string(),
-                                ],
-                            )
-                            .is_ok()
-                        {
-                            touched = true;
-                        } else {
+                        if !cleanup_existing_command(family, &args, runner)? {
                             break;
                         }
+                        touched = true;
                     }
                 }
             }
-            for chain in chains {
-                if runner
-                    .run(
-                        family,
-                        &[
-                            "-w".to_string(),
-                            "10".to_string(),
-                            "-t".to_string(),
-                            (*table).to_string(),
-                            "-F".to_string(),
-                            chain.to_string(),
-                        ],
-                    )
-                    .is_ok()
-                {
-                    touched = true;
-                }
-                if runner
-                    .run(
-                        family,
-                        &[
-                            "-w".to_string(),
-                            "10".to_string(),
-                            "-t".to_string(),
-                            (*table).to_string(),
-                            "-X".to_string(),
-                            chain.to_string(),
-                        ],
-                    )
-                    .is_ok()
-                {
-                    touched = true;
+            // Flush all chains before deleting any cross-referenced chains.
+            for action in ["-F", "-X"] {
+                for chain in chains {
+                    let args: Vec<_> = prefix
+                        .iter()
+                        .cloned()
+                        .chain([action, chain].map(str::to_string))
+                        .collect();
+                    touched |= cleanup_existing_command(family, &args, runner)?;
                 }
             }
         }
     }
-    // Remove nft table if present.
-    if runner
-        .run(
-            "nft",
-            &[
-                "delete".to_string(),
-                "table".to_string(),
-                "inet".to_string(),
-                "box".to_string(),
-            ],
-        )
-        .is_ok()
-    {
-        touched = true;
-    }
+    // Missing tools/rules are harmless; permissions, lock failures and other
+    // real errors must abort a stop rather than leave stale interception behind.
+    touched |= cleanup_existing_command(
+        "nft",
+        &["delete", "table", "inet", "box"].map(str::to_string),
+        runner,
+    )?;
     for ip_flag in ["-4", "-6"] {
         for mark in [TPROXY_MARK, TUN_BYPASS_MARK, TUN_ROUTE_MARK] {
+            let args = [ip_flag, "rule", "del", "fwmark", mark].map(str::to_string);
             for _ in 0..4 {
-                if runner
-                    .run(
-                        "ip",
-                        &[
-                            ip_flag.to_string(),
-                            "rule".to_string(),
-                            "del".to_string(),
-                            "fwmark".to_string(),
-                            mark.to_string(),
-                        ],
-                    )
-                    .is_ok()
-                {
-                    touched = true;
-                } else {
+                if !cleanup_existing_command("ip", &args, runner)? {
                     break;
                 }
-            }
-        }
-        for table in ["100", TPROXY_TABLE, TUN_ROUTE_TABLE] {
-            if runner
-                .run(
-                    "ip",
-                    &[
-                        ip_flag.to_string(),
-                        "route".to_string(),
-                        "flush".to_string(),
-                        "table".to_string(),
-                        table.to_string(),
-                    ],
-                )
-                .is_ok()
-            {
                 touched = true;
             }
         }
+        for table in ["100", TPROXY_TABLE, TUN_ROUTE_TABLE] {
+            let args = [ip_flag, "route", "flush", "table", table].map(str::to_string);
+            touched |= cleanup_existing_command("ip", &args, runner)?;
+        }
     }
-    touched
+    Ok(touched)
+}
+
+fn cleanup_chain_snapshot(
+    family: &str,
+    table: &str,
+    snapshot: &str,
+    owned: &[&str],
+    runner: &mut dyn Runner,
+) -> Result<bool> {
+    let mut chains = BTreeSet::new();
+    let mut references = Vec::new();
+    for line in snapshot.lines() {
+        let fields = split_rule_arguments(line)?;
+        if fields.first().map(String::as_str) == Some("-N") {
+            if let Some(chain) = fields
+                .get(1)
+                .filter(|chain| owned.contains(&chain.as_str()))
+            {
+                chains.insert(chain.clone());
+            }
+        } else if fields.first().map(String::as_str) == Some("-A")
+            && fields
+                .get(1)
+                .is_some_and(|chain| !owned.contains(&chain.as_str()))
+            && fields.windows(2).any(|pair| {
+                matches!(pair[0].as_str(), "-j" | "--jump" | "-g" | "--goto")
+                    && owned.contains(&pair[1].as_str())
+            })
+        {
+            let mut delete = fields;
+            delete[0] = "-D".to_string();
+            references.push(delete);
+        }
+    }
+    let mut touched = false;
+    let prefix = ["-w", "10", "-t", table].map(str::to_string);
+    // Match exact observed rules, including selectors/quoted comments. Never
+    // delete by ordinal: another module can insert a rule after this snapshot.
+    for delete in references {
+        let args: Vec<_> = prefix.iter().cloned().chain(delete).collect();
+        touched |= cleanup_existing_command(family, &args, runner)?;
+    }
+    // Flush every owned chain before deleting any; they can reference each other.
+    for action in ["-F", "-X"] {
+        for chain in &chains {
+            let args: Vec<_> = prefix
+                .iter()
+                .cloned()
+                .chain([action.to_string(), chain.clone()])
+                .collect();
+            touched |= cleanup_existing_command(family, &args, runner)?;
+        }
+    }
+    Ok(touched)
+}
+
+fn firewall_snapshot_unavailable(family: &str, error: &BoxError) -> bool {
+    // A native executable lookup failure is distinct from an xtables extension
+    // failing to decode an existing table with the same "No such file" text.
+    if error.code == ErrorCode::NotFound {
+        return true;
+    }
+    let text = format!(
+        "{} {}",
+        error.message,
+        error.detail.as_deref().unwrap_or_default()
+    )
+    .to_lowercase();
+    (text.contains(format!("can't initialize {family} table").as_str())
+        && text.contains("table does not exist"))
+        || (family == "ip6tables" && text.contains("address family not supported by protocol"))
+}
+
+fn cleanup_existing_command(
+    command: &str,
+    args: &[String],
+    runner: &mut dyn Runner,
+) -> Result<bool> {
+    match runner.run(command, args) {
+        Ok(()) => Ok(true),
+        Err(error) if already_absent(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Decode iptables -S quoting without evaluating any shell syntax.
+fn split_rule_arguments(line: &str) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in line.chars() {
+        if escaped {
+            field.push(ch);
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            started = true;
+        } else if quote.is_none() && ch.is_whitespace() {
+            if started {
+                fields.push(std::mem::take(&mut field));
+                started = false;
+            }
+        } else {
+            field.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() || escaped {
+        return Err(BoxError::protocol(
+            "invalid quoting in firewall rule snapshot",
+        ));
+    }
+    if started {
+        fields.push(field);
+    }
+    Ok(fields)
 }
 
 pub fn apply_tun_sysctl(tun_device: &str, runner: &mut dyn Runner) {
@@ -4123,7 +4222,9 @@ fn has_table(command: &str, table: &str) -> bool {
         probe.args(["-w", "1"]);
     }
     probe
-        .args(["-t", table, "-L"])
+        // -S prints numeric rules. -L can perform reverse DNS lookups for each
+        // address and stall capability detection while the proxy is changing.
+        .args(["-t", table, "-S"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -4597,6 +4698,247 @@ mod tests {
         assert_eq!(
             super::parse_ip_addr_output(v6, "meta", true),
             vec!["2409:815a:ec81::1/128".to_string()]
+        );
+    }
+
+    #[test]
+    fn snapshot_cleanup_preserves_other_chains_and_removes_every_observed_reference() {
+        let snapshot = r#"-P PREROUTING ACCEPT
+-N BOX_TPROXY
+-N LOCAL_IP_V4
+-N OTHER_MODULE
+-A PREROUTING -p tcp -m comment --comment "app's \"quoted\" proxy" -j BOX_TPROXY
+-A PREROUTING -p tcp -m comment --comment "app's \"quoted\" proxy" -j BOX_TPROXY
+-A OTHER_MODULE -s 192.0.2.0/24 -g LOCAL_IP_V4
+-A OTHER_MODULE -j RETURN
+-A BOX_TPROXY -j LOCAL_IP_V4
+"#;
+        let mut runner = FakeRunner {
+            commands: Vec::new(),
+            fail_at: None,
+        };
+        assert!(super::cleanup_chain_snapshot(
+            "iptables",
+            "mangle",
+            snapshot,
+            &["BOX_TPROXY", "LOCAL_IP_V4"],
+            &mut runner,
+        )
+        .expect("snapshot cleanup"));
+        assert_eq!(runner.commands.len(), 7);
+        assert_eq!(
+            runner.commands[0], runner.commands[1],
+            "duplicate installed jumps must both be removed"
+        );
+        assert!(runner.commands[0].contains(&"app's \"quoted\" proxy".to_string()));
+        assert!(runner.commands[2]
+            .windows(2)
+            .any(|pair| pair == ["-g", "LOCAL_IP_V4"]));
+        for command in &runner.commands[3..] {
+            assert!(!command.contains(&"OTHER_MODULE".to_string()));
+        }
+        assert!(runner.commands[3..5]
+            .iter()
+            .all(|command| command.contains(&"-F".to_string())));
+        assert!(runner.commands[5..]
+            .iter()
+            .all(|command| command.contains(&"-X".to_string())));
+    }
+
+    struct AbsentRulesRunner {
+        commands: usize,
+        queries: usize,
+        snapshot: bool,
+    }
+
+    impl Runner for AbsentRulesRunner {
+        fn run(&mut self, _command: &str, _args: &[String]) -> crate::error::Result<()> {
+            self.commands += 1;
+            Err(crate::error::BoxError::new(
+                crate::error::ErrorCode::Command,
+                "No such file or directory",
+            ))
+        }
+
+        fn capture(
+            &mut self,
+            _command: &str,
+            _args: &[String],
+        ) -> crate::error::Result<Option<String>> {
+            if self.snapshot {
+                self.queries += 1;
+                Ok(Some(
+                    "-P OUTPUT ACCEPT\n-N OTHER_MODULE\n-A OUTPUT -j OTHER_MODULE\n".to_string(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn empty_snapshot_avoids_hundreds_of_absent_chain_commands() {
+        let mut legacy = AbsentRulesRunner {
+            commands: 0,
+            queries: 0,
+            snapshot: false,
+        };
+        assert!(!super::cleanup_stale(&mut legacy).expect("legacy cleanup"));
+        let mut snapshot = AbsentRulesRunner {
+            commands: 0,
+            queries: 0,
+            snapshot: true,
+        };
+        assert!(!super::cleanup_stale(&mut snapshot).expect("snapshot cleanup"));
+        assert_eq!(snapshot.queries, 6);
+        assert_eq!(
+            snapshot.commands, 13,
+            "only nft/routing cleanup remains for empty firewall snapshots"
+        );
+        assert!(legacy.commands > 600);
+        eprintln!(
+            "absent-chain cleanup command count: {} -> {}",
+            legacy.commands,
+            snapshot.queries + snapshot.commands
+        );
+    }
+
+    #[test]
+    fn snapshot_query_permission_and_lock_errors_are_not_ignored() {
+        struct FailingSnapshot<'a>(&'a str);
+        impl Runner for FailingSnapshot<'_> {
+            fn run(&mut self, _command: &str, _args: &[String]) -> crate::error::Result<()> {
+                panic!("a failed inventory must not mutate firewall rules")
+            }
+            fn capture(
+                &mut self,
+                _command: &str,
+                _args: &[String],
+            ) -> crate::error::Result<Option<String>> {
+                Err(crate::error::BoxError::new(
+                    crate::error::ErrorCode::Command,
+                    self.0,
+                ))
+            }
+        }
+        for message in [
+            "Permission denied",
+            "Operation not permitted",
+            "Resource temporarily unavailable (os error 11)",
+            "Device or resource busy",
+            "Couldn't load match 'owner': No such file or directory",
+            "could not open xtables lock: No such file or directory",
+            "Invalid argument",
+        ] {
+            let error = super::cleanup_stale(&mut FailingSnapshot(message))
+                .expect_err("real query failure");
+            assert_eq!(error.code, crate::error::ErrorCode::Command);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn firewall_inventory_only_ignores_explicit_backend_absence() {
+        use crate::error::{BoxError, ErrorCode};
+        assert!(super::firewall_snapshot_unavailable(
+            "iptables",
+            &BoxError::new(ErrorCode::NotFound, "missing executable")
+        ));
+        assert!(super::firewall_snapshot_unavailable(
+            "iptables",
+            &BoxError::new(
+                ErrorCode::Command,
+                "can't initialize iptables table 'nat': Table does not exist"
+            )
+        ));
+        assert!(super::firewall_snapshot_unavailable(
+            "ip6tables",
+            &BoxError::new(
+                ErrorCode::Command,
+                "can't initialize ip6tables table 'nat': Table does not exist"
+            )
+        ));
+        assert!(super::firewall_snapshot_unavailable(
+            "ip6tables",
+            &BoxError::new(
+                ErrorCode::Command,
+                "Address family not supported by protocol"
+            )
+        ));
+        assert!(!super::firewall_snapshot_unavailable(
+            "iptables",
+            &BoxError::new(
+                ErrorCode::Command,
+                "Couldn't load match 'owner': No such file or directory"
+            )
+        ));
+        assert!(!super::firewall_snapshot_unavailable(
+            "iptables",
+            &BoxError::new(ErrorCode::Command, "Invalid argument")
+        ));
+    }
+
+    #[test]
+    fn snapshot_cleanup_propagates_mutation_errors_and_rejects_malformed_quotes() {
+        let mut failing = FakeRunner {
+            commands: Vec::new(),
+            fail_at: Some(1),
+        };
+        assert!(super::cleanup_chain_snapshot(
+            "iptables",
+            "nat",
+            "-N BOX_DNS\n",
+            &["BOX_DNS"],
+            &mut failing
+        )
+        .is_err());
+        let mut malformed = FakeRunner {
+            commands: Vec::new(),
+            fail_at: None,
+        };
+        assert!(super::cleanup_chain_snapshot(
+            "iptables",
+            "nat",
+            "-A OUTPUT --comment \"unterminated -j BOX_DNS\n",
+            &["BOX_DNS"],
+            &mut malformed
+        )
+        .is_err());
+        assert!(malformed.commands.is_empty());
+    }
+
+    #[test]
+    fn cleanup_all_does_not_repeat_shared_mode_rules() {
+        let mut runner = FakeRunner {
+            commands: Vec::new(),
+            fail_at: None,
+        };
+        super::cleanup_all(&settings("tproxy"), full(), Some(1053), None, &mut runner)
+            .expect("cleanup all modes");
+        let unique: std::collections::BTreeSet<_> = runner.commands.iter().collect();
+        assert_eq!(
+            runner.commands.len(),
+            unique.len(),
+            "shared cleanup commands repeated"
+        );
+        let mut old_rules = Vec::new();
+        for mode in ["tun", "tproxy", "redirect", "mixed", "enhance"] {
+            old_rules.extend(
+                super::plan_with_dns_and_rules(&settings(mode), full(), Some(1053), None)
+                    .expect("mode plan")
+                    .rules,
+            );
+        }
+        let mut old_runner = FakeRunner {
+            commands: Vec::new(),
+            fail_at: None,
+        };
+        super::cleanup_rules(old_rules.iter().rev(), &mut old_runner).expect("original cleanup");
+        assert!(runner.commands.len() < old_runner.commands.len());
+        eprintln!(
+            "all-mode cleanup command count: {} -> {}",
+            old_runner.commands.len(),
+            runner.commands.len()
         );
     }
 

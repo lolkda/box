@@ -1198,7 +1198,27 @@ fn send_request(socket: &Path, method: &str, params: Value, timeout: Duration) -
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let mut limited = reader.by_ref().take((MAX_FRAME_BYTES + 1) as u64);
-    let read = limited.read_line(&mut line)?;
+    let read = limited.read_line(&mut line).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) {
+            let mut timeout_error = BoxError::new(
+                ErrorCode::Timeout,
+                "timed out waiting for daemon response; operation may still be running",
+            )
+            .with_detail(format!(
+                "{method}: no response within {}ms; check status before retrying",
+                timeout.as_millis()
+            ));
+            // The request has already been sent. Retrying a mutation could start
+            // a second service transaction while the first is still running.
+            timeout_error.retryable = false;
+            timeout_error
+        } else {
+            BoxError::from(error)
+        }
+    })?;
     if read == 0 {
         return Err(BoxError::protocol(
             "daemon closed the connection without a response",

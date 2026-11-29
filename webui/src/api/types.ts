@@ -22,6 +22,10 @@ export interface StatusData {
   config_exists: boolean;
   subscriptions: number;
   active_tasks: number;
+  txid?: string | null;
+  action?: ServiceAction | null;
+  phase?: string;
+  last_error?: string | null;
   control?: ControlState;
 }
 

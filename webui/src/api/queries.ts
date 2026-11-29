@@ -20,14 +20,17 @@ export const queryKeys = {
   networkRules: ["network-rules"] as const,
 };
 
-export function useStatusQuery(options: { enabled?: boolean; live?: boolean } = {}) {
-  const { enabled = true, live = false } = options;
+export function useStatusQuery(options: { enabled?: boolean; live?: boolean; busy?: boolean } = {}) {
+  const { enabled = true, live = false, busy = false } = options;
   return useQuery({
     queryKey: queryKeys.status,
     queryFn: api.status,
     enabled,
     retry: live ? 1 : 3,
-    refetchInterval: live ? 15_000 : false,
+    refetchInterval: live ? (query) => {
+      const phase = query.state.data?.phase;
+      return busy || (phase && ["preparing", "switching", "verifying", "rolling_back"].includes(phase)) ? 1_000 : 15_000;
+    } : false,
     staleTime: live ? 10_000 : 30_000,
   });
 }

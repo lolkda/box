@@ -570,9 +570,19 @@ pub fn control_loop(paths: crate::paths::Paths) {
             let tun_dev = crate::service::tun_device_name(&paths);
             let current_ips = crate::network::collect_dynamic_local_ips(&tun_dev);
             if last_ips.as_ref() != Some(&current_ips) {
-                let mut runner = crate::network::SystemRunner;
-                if crate::network::refresh_local_ip_chains(&paths, &mut runner).is_ok() {
-                    last_ips = Some(current_ips);
+                // Serialize dynamic refresh with start/stop so it cannot recreate
+                // a LOCAL_IP chain while a stop is deleting the network rules.
+                if let Ok(_operation) = crate::service::lock_operation(&paths) {
+                    if crate::service::status(&paths)
+                        .ok()
+                        .and_then(|status| status["running"].as_bool())
+                        == Some(true)
+                    {
+                        let mut runner = crate::network::SystemRunner;
+                        if crate::network::refresh_local_ip_chains(&paths, &mut runner).is_ok() {
+                            last_ips = Some(current_ips);
+                        }
+                    }
                 }
             }
         } else {
@@ -584,74 +594,102 @@ pub fn control_loop(paths: crate::paths::Paths) {
             continue;
         }
         let state = read_current();
-        if tracker.observe(state, now).is_none() {
-            continue;
-        }
-        let Some(state) = tracker.last().cloned() else {
-            continue;
-        };
-        let Ok(store) = crate::settings::SettingsStore::open(paths.clone()) else {
-            continue;
-        };
-        let Ok(settings) = store.load() else {
-            continue;
-        };
-        let settings = Value::Object(settings);
-        let control_enabled = settings
-            .get("enable_network_service_control")
-            .and_then(Value::as_str)
-            .is_some_and(|v| v == "true");
-        if !control_enabled {
-            first_observed = false;
-            continue;
-        }
-        // On a genuine subsequent network transition (not initial daemon boot), release any
-        // prior single-network manual override so network event control works naturally like legacy.
-        let control = crate::service::control(&paths);
-        if first_observed {
-            first_observed = false;
-            if control["mode"].as_str() != Some("auto") {
-                continue;
-            }
-        } else if control["mode"].as_str() != Some("auto") {
-            let _ = crate::service::write_control(
-                &paths,
-                "auto",
-                if running_now { "running" } else { "stopped" },
-            );
-        }
-
-        if running_now && should_stop(&state, &settings, running_now) {
-            let _ = crate::task::interrupt_all(&paths);
-            match crate::service::stop(&paths) {
-                Ok(_) => {
-                    let _ = crate::util::atomic_write(&paths.event_stop, b"network\n", 0o600);
-                    let _ = crate::service::write_control(&paths, "auto", "stopped");
-                    retry.reset();
-                    let _ = crate::util::remove_file_if_exists(&paths.event_state);
-                }
-                Err(error) => {
-                    let _ = crate::service::write_control(&paths, "auto", "stopped");
-                    retry.failed(now, &error.message);
-                    retry.save(&paths);
-                }
-            }
-        } else if !running_now && should_start(&state, &settings, paths.event_stop.is_file()) {
-            match crate::service::start(&paths) {
-                Ok(_) => {
-                    let _ = crate::util::remove_file_if_exists(&paths.event_stop);
-                    let _ = crate::service::write_control(&paths, "auto", "running");
-                    retry.reset();
-                    let _ = crate::util::remove_file_if_exists(&paths.event_state);
-                }
-                Err(error) => {
-                    let _ = crate::service::write_control(&paths, "auto", "running");
-                    retry.failed(now, &error.message);
-                    retry.save(&paths);
-                }
+        if let Err(error) = control_tick(
+            &paths,
+            &mut tracker,
+            &mut retry,
+            &mut first_observed,
+            state,
+            now,
+        ) {
+            if error.code != crate::error::ErrorCode::Busy {
+                retry.failed(now, &error.message);
+                retry.save(&paths);
             }
         }
     }
+}
+
+fn control_tick(
+    paths: &crate::paths::Paths,
+    tracker: &mut EventTracker,
+    retry: &mut EventRetry,
+    first_observed: &mut bool,
+    state: NetworkState,
+    now: u64,
+) -> crate::error::Result<()> {
+    // Acquire before consuming a transition or changing manual control. Busy
+    // leaves the event pending for a later tick and has no control/task effects.
+    let operation = crate::service::lock_operation(paths)?;
+    let running_now = crate::service::status(paths)?["running"]
+        .as_bool()
+        .unwrap_or(false);
+    if tracker.observe(state, now).is_none() {
+        return Ok(());
+    }
+    let Some(state) = tracker.last().cloned() else {
+        return Ok(());
+    };
+    let Ok(store) = crate::settings::SettingsStore::open(paths.clone()) else {
+        return Ok(());
+    };
+    let Ok(settings) = store.load() else {
+        return Ok(());
+    };
+    let settings = Value::Object(settings);
+    let control_enabled = settings
+        .get("enable_network_service_control")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == "true");
+    if !control_enabled {
+        *first_observed = false;
+        return Ok(());
+    }
+    // A subsequent real network transition releases the previous manual override.
+    let control = crate::service::control(paths);
+    if *first_observed {
+        *first_observed = false;
+        if control["mode"].as_str() != Some("auto") {
+            return Ok(());
+        }
+    } else if control["mode"].as_str() != Some("auto") {
+        let _ = crate::service::write_control(
+            paths,
+            "auto",
+            if running_now { "running" } else { "stopped" },
+        );
+    }
+    if running_now && should_stop(&state, &settings, running_now) {
+        // The already-held guard executes stop, including task interruption.
+        match operation.stop() {
+            Ok(_) => {
+                let _ = crate::util::atomic_write(&paths.event_stop, b"network\n", 0o600);
+                let _ = crate::service::write_control(paths, "auto", "stopped");
+                retry.reset();
+                let _ = crate::util::remove_file_if_exists(&paths.event_state);
+            }
+            Err(error) => {
+                let _ = crate::service::write_control(paths, "auto", "stopped");
+                retry.failed(now, &error.message);
+                retry.save(paths);
+            }
+        }
+    } else if !running_now && should_start(&state, &settings, paths.event_stop.is_file()) {
+        match operation.start() {
+            Ok(_) => {
+                let _ = crate::util::remove_file_if_exists(&paths.event_stop);
+                let _ = crate::service::write_control(paths, "auto", "running");
+                retry.reset();
+                let _ = crate::util::remove_file_if_exists(&paths.event_state);
+            }
+            Err(error) => {
+                let _ = crate::service::write_control(paths, "auto", "running");
+                retry.failed(now, &error.message);
+                retry.save(paths);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -663,6 +701,50 @@ mod tests {
     };
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn busy_control_tick_has_no_side_effects_and_does_not_consume_the_event() {
+        let root = std::env::temp_dir().join(format!(
+            "boxctl-event-busy-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let paths = crate::paths::Paths::new(root.clone());
+        crate::service::write_control(&paths, "manual", "stopped").expect("manual control");
+        let before = std::fs::read(&paths.control_state).expect("control bytes");
+        let operation = crate::service::lock_operation(&paths).expect("hold operation");
+        let state = current_state("default via 192.168.1.1 dev wlan0", "SSID: Home");
+        let mut tracker = EventTracker::new(Duration::ZERO);
+        assert!(tracker.observe(state.clone(), 0).is_none());
+        let mut retry = super::EventRetry::new(5);
+        let mut first_observed = false;
+        let error = super::control_tick(
+            &paths,
+            &mut tracker,
+            &mut retry,
+            &mut first_observed,
+            state.clone(),
+            1,
+        )
+        .expect_err("busy tick");
+        assert_eq!(error.code, crate::error::ErrorCode::Busy);
+        assert_eq!(retry.failures, 0);
+        assert!(retry.last_error.is_none());
+        assert!(!first_observed);
+        assert!(
+            tracker.last().is_none(),
+            "busy tick must not emit/consume the transition"
+        );
+        assert_eq!(
+            std::fs::read(&paths.control_state).expect("control bytes"),
+            before
+        );
+        assert!(!paths.event_state.exists());
+        assert!(!paths.service_state.exists());
+        drop(operation);
+        assert_eq!(tracker.observe(state.clone(), 2), Some(state));
+        std::fs::remove_dir_all(root).expect("remove root");
+    }
 
     #[test]
     fn parses_route_transports() {
