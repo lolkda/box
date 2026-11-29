@@ -139,5 +139,20 @@
       },
       "active_tasks": 0
     }
+  },
+  "post_acceptance_observation": {
+    "note": "Acceptance ended with the core stopped (verified 02:18). At 02:19:23 an external start request set control to manual/running; it was not issued by the acceptance script, which had already exited, and the service was left untouched.",
+    "observed_state": {
+      "running": true,
+      "phase": "applied",
+      "action": "start",
+      "last_error": null,
+      "control": {
+        "mode": "manual",
+        "desired": "running"
+      },
+      "active_tasks": 0
+    },
+    "schedule_involved": false
   }
 }
