@@ -17,15 +17,24 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        Self::start_with_path(None)
+    }
+
+    fn start_with_path(path: Option<&Path>) -> Self {
         let root = temp_root();
         init_root(&root);
         let socket = root.join("run").join("boxctl").join("control.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_boxctl"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_boxctl"));
+        command
             .arg("daemon")
             .arg("--root")
             .arg(&root)
             .arg("--socket")
-            .arg(&socket)
+            .arg(&socket);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let child = command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -372,6 +381,54 @@ fn version_is_local_and_status_works_online() {
     assert_eq!(status["ok"], true);
     assert_eq!(status["data"]["daemon"], true);
     assert_eq!(status["data"]["running"], false);
+}
+
+#[test]
+fn status_get_does_not_reprobe_firewall_capabilities() {
+    let probe_root = temp_root();
+    let bin = probe_root.join("bin");
+    fs::create_dir_all(&bin).expect("create fake command directory");
+    let probe_log = probe_root.join("capability-probes.log");
+    for command in ["iptables", "ip6tables"] {
+        let executable = bin.join(command);
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf x >> '{}'\nexit 0\n", probe_log.display()),
+        )
+        .expect("write fake firewall probe");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("make fake firewall probe executable");
+    }
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut search_path = vec![bin];
+    search_path.extend(std::env::split_paths(&original_path));
+    let daemon_path = std::env::join_paths(search_path).expect("join test PATH");
+    let daemon_path = Path::new(&daemon_path);
+    let daemon = Daemon::start_with_path(Some(daemon_path));
+
+    let probe_count = || fs::read(&probe_log).map_or(0, |bytes| bytes.len());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe_count() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        probe_count() >= 2,
+        "daemon did not warm firewall capabilities"
+    );
+    thread::sleep(Duration::from_millis(100));
+    let before_status = probe_count();
+
+    let status = daemon.request("status.get", json!({}));
+    assert_eq!(status["ok"], true, "{status}");
+    assert!(status["data"]["network_plan"].is_object());
+    assert_eq!(
+        probe_count(),
+        before_status,
+        "status.get must not rerun firewall probes that may block on xtables locks"
+    );
+
+    drop(daemon);
+    fs::remove_dir_all(probe_root).expect("remove fake command directory");
 }
 
 #[test]
